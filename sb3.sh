@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.3.2"
+SB_VER="v2.3.3"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -48,6 +48,7 @@ VLESS_INSTALLED=1
 VLESS_UUID=""
 REALITY_PVK=""
 REALITY_PBK=""
+REALITY_SID=""
 SNELL_INSTALLED=0
 SNELL_PSK=""
 SNELL_DNS=""
@@ -309,6 +310,22 @@ gen_reality() {
     [[ -n $REALITY_PVK && -n $REALITY_PBK ]] || err "解析 REALITY 密钥失败"
 }
 
+gen_short_id() {
+    local sid=""
+    if command -v openssl >/dev/null 2>&1; then
+        sid=$(openssl rand -hex 4 2>/dev/null || true)
+    fi
+    if [[ ! $sid =~ ^[0-9a-f]{8}$ ]]; then
+        sid=$(od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+    fi
+    printf '%s' "${sid:-}"
+}
+
+valid_short_id() {
+    [[ -z $1 ]] && return 0
+    [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]
+}
+
 esc() {
     local s="$1"
     s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
@@ -328,7 +345,14 @@ urlencode() {
 }
 
 valid_port() { [[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
-valid_domain() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $1 == *.* ]]; }
+valid_domain() {
+    local d=$1
+    [[ $d =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $d == *.* ]] || return 1
+    valid_ipv4 "$d" && return 1
+    valid_ipv6 "$d" && return 1
+    [[ $d =~ ^[0-9.]+$ ]] && return 1
+    return 0
+}
 valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
 vless_enabled() { [[ ${VLESS_INSTALLED:-1} == 1 ]]; }
 
@@ -348,7 +372,7 @@ write_config() {
         "reality": {
           "enabled": true,
           "handshake": { "server": "$REALITY_SNI", "server_port": 443 },
-          "private_key": "$REALITY_PVK", "short_id": [""]
+          "private_key": "$REALITY_PVK", "short_id": ["${REALITY_SID:-}"]
         }
       }
     }
@@ -373,8 +397,10 @@ node_name() {
 }
 
 vless_link() {
-    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&type=tcp#%s\n' \
-        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$2"
+    local sid_param=""
+    [[ -n ${REALITY_SID:-} ]] && sid_param="&sid=${REALITY_SID}"
+    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s%s&type=tcp#%s\n' \
+        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$sid_param" "$2"
 }
 
 yaml_vless() {
@@ -392,7 +418,7 @@ yaml_vless() {
     client-fingerprint: chrome
     reality-opts:
       public-key: "$REALITY_PBK"
-      short-id: ""
+      short-id: "${REALITY_SID:-}"
 EOF
 }
 
@@ -404,7 +430,7 @@ json_vless() {
     "tls": {
       "enabled": true, "server_name": "$REALITY_SNI",
       "utls": { "enabled": true, "fingerprint": "chrome" },
-      "reality": { "enabled": true, "public_key": "$REALITY_PBK", "short_id": "" }
+      "reality": { "enabled": true, "public_key": "$REALITY_PBK", "short_id": "${REALITY_SID:-}" }
     }
   }
 EOF
@@ -618,7 +644,7 @@ remove_vless() {
     vless_enabled || { warn "Vless 未安装"; pause; return; }
     confirm "删除 Vless 配置？" || return
     remove_vless_files
-    VLESS_INSTALLED=0; VLESS_UUID=""; REALITY_PVK=""; REALITY_PBK=""
+    VLESS_INSTALLED=0; VLESS_UUID=""; REALITY_PVK=""; REALITY_PBK=""; REALITY_SID=""
     save_meta; write_outputs
     ok "Vless 已删除"; pause
 }
@@ -997,7 +1023,7 @@ save_meta() {
     (
         umask 077
         local k
-        for k in VLESS_PORT VLESS_UUID REALITY_SNI REALITY_PVK REALITY_PBK VLESS_INSTALLED \
+        for k in VLESS_PORT VLESS_UUID REALITY_SNI REALITY_PVK REALITY_PBK REALITY_SID VLESS_INSTALLED \
             SNELL_PORT SNELL_PSK SNELL_DNS SNELL_MODE SNELL_DNS_IP_PREFERENCE SNELL_IPV6_ENABLE SNELL_INSTALLED \
             IPV4 IPV6 V4_COUNTRY V6_COUNTRY \
             ARGO_NODE_PORT ARGO_NODE_UUID ARGO_NODE_PATH ARGO_IP_VERSION ARGO_QUICK_HOST ARGO_DOMAIN; do
@@ -1013,7 +1039,7 @@ load_meta() {
     # shellcheck disable=SC1090
     . "$SB_META"
     : "${VLESS_PORT:=55201}" "${SNELL_PORT:=55301}" "${REALITY_SNI:=www.microsoft.com}"
-    : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${VLESS_INSTALLED:=1}"
+    : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${REALITY_SID:=}" "${VLESS_INSTALLED:=1}"
     : "${SNELL_PSK:=}" "${SNELL_DNS:=}" "${SNELL_MODE:=default}"
     : "${SNELL_DNS_IP_PREFERENCE:=default}" "${SNELL_IPV6_ENABLE:=false}" "${SNELL_INSTALLED:=0}"
     : "${IPV4:=}" "${IPV6:=}" "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
@@ -1432,7 +1458,10 @@ close_port() {
             done
         done
     done
-    ((p_ok)) && command -v iptables-save >/dev/null 2>&1 && iptables-save >/etc/iptables/rules.v4 2>/dev/null || true
+    if ((p_ok)); then
+        command -v iptables-save >/dev/null 2>&1 && iptables-save >/etc/iptables/rules.v4 2>/dev/null || true
+        command -v ip6tables-save >/dev/null 2>&1 && ip6tables-save >/etc/iptables/rules.v6 2>/dev/null || true
+    fi
 }
 
 port_in_use() {
@@ -1596,6 +1625,7 @@ do_install() {
     if vless_enabled; then
         [[ -n $VLESS_UUID ]] || VLESS_UUID=$(gen_uuid)
         [[ -n $REALITY_PVK && -n $REALITY_PBK ]] || gen_reality
+        [[ -n ${REALITY_SID:-} ]] || REALITY_SID=$(gen_short_id)
     fi
     if [[ ${SNELL_INSTALLED:-0} != 3 ]]; then
         [[ -n $SNELL_PSK ]] || SNELL_PSK=$(gen_psk)
@@ -1696,7 +1726,7 @@ regenerate() {
     vless_enabled || snell_enabled || { warn "没有可重新生成的配置"; pause; return; }
     confirm "重新生成 UUID/密钥/PSK 并重启？" || return
     refresh_ips || true
-    vless_enabled && { VLESS_UUID=$(gen_uuid); gen_reality; }
+    vless_enabled && { VLESS_UUID=$(gen_uuid); gen_reality; REALITY_SID=$(gen_short_id); }
     snell_enabled && { snell_check_ipv6 || true; SNELL_PSK=$(gen_psk); }
     save_meta; apply_config && { ok "已重新生成"; show_result; } || warn "应用失败"
     pause
@@ -1708,9 +1738,9 @@ add_vless() {
     VLESS_PORT=$(ask_port "Vless 端口" "55201" "$(snell_enabled && echo "$SNELL_PORT")" tcp)
     REALITY_SNI=$(ask_domain "Vless SNI" "www.microsoft.com")
     [[ -x $SB_CORE ]] || install_core
-    VLESS_UUID=$(gen_uuid); gen_reality; VLESS_INSTALLED=1; save_meta
+    VLESS_UUID=$(gen_uuid); gen_reality; REALITY_SID=$(gen_short_id); VLESS_INSTALLED=1; save_meta
     install_vless && { write_outputs; ok "Vless 添加完成"; show_result; } || {
-        remove_vless_files; VLESS_INSTALLED=0; VLESS_UUID=""; REALITY_PVK=""; REALITY_PBK=""; save_meta; write_outputs; warn "Vless 添加失败"; }
+        remove_vless_files; VLESS_INSTALLED=0; VLESS_UUID=""; REALITY_PVK=""; REALITY_PBK=""; REALITY_SID=""; save_meta; write_outputs; warn "Vless 添加失败"; }
     pause
 }
 

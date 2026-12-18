@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.2.3"
+SB_VER="v2.2.4"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -3154,14 +3154,18 @@ do_install() {
     chmod 711 "$SB_DIR" 2>/dev/null || true
     chmod 755 "$SB_DIR/bin" 2>/dev/null || true
     chmod 700 "$SB_LOG" 2>/dev/null || true
-    local existing_worker=""
-    existing_worker=$(running_worker_pid) || existing_worker=""
-    if [[ -n $existing_worker ]]; then
-        warn "后台安装仍在运行（PID $existing_worker），不会重复启动或覆盖配置"
-        echo "  实时进度: tail -f $SB_LOG/install-console.log"
-        echo "  查看状态: sb3 --doctor"
-        [[ -t 1 ]] && tail_follow_worker "$existing_worker" "$SB_LOG/install-console.log"
-        return 0
+    # 注意：worker 自身也会执行 do_install，且此时 pid 文件里就是它自己的 PID，
+    # 不能把它误判成“已有另一个 worker 在运行”而直接成功退出。
+    if [[ ${SB_WORKER:-0} != 1 ]]; then
+        local existing_worker=""
+        existing_worker=$(running_worker_pid) || existing_worker=""
+        if [[ -n $existing_worker ]]; then
+            warn "后台安装仍在运行（PID $existing_worker），不会重复启动或覆盖配置"
+            echo "  实时进度: tail -f $SB_LOG/install-console.log"
+            echo "  查看状态: sb3 --doctor"
+            [[ -t 1 ]] && tail_follow_worker "$existing_worker" "$SB_LOG/install-console.log"
+            return 0
+        fi
     fi
     mark "开始安装/修复 sb3（阶段进度记录在 ${SB_INSTALL_LOG}）..."
     trap 'mark "安装被中断（Ctrl-C/HUP），已保留下载断点；重新运行同一命令可继续"; exit 130' INT HUP
@@ -3227,6 +3231,7 @@ do_install() {
     fi
 
     save_meta || err "保存配置失败"
+    local install_failed=0
     if vless_enabled; then
         mark "正在创建 Vless 服务..."
         if install_vless; then
@@ -3241,15 +3246,23 @@ do_install() {
             ok "Snell 安装完成"
         else
             warn "Snell 安装失败，可稍后执行 sb3 --install 重试"
+            if snell_supported; then
+                install_failed=1
+            fi
         fi
     fi
     save_meta || true
     mark "正在生成客户端配置..."
     write_outputs || warn "客户端配置生成失败"
     remove_old_shortcuts
-    mark "安装流程完成"
+    mark "安装流程结束"
     trap - INT HUP TERM
+    if ((install_failed)); then
+        warn "sb3 安装未完全完成：Snell 安装失败，请查看 ${SB_LOG}/install-console.log"
+        return 1
+    fi
     ok "sb3 安装完成，输入 sb3 进入主菜单"
+    return 0
 }
 
 # ================================================================ 修改配置

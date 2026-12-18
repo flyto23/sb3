@@ -27,8 +27,6 @@ SB_ARGO_NODE_SERVICE="sb3-argo-node"
 SB_SNELL_BIN="$SB_DIR/bin/snell-server"
 SB_SNELL_DIR="$SB_DIR/snell"
 SB_SNELL_CONF="$SB_SNELL_DIR/snell-main.conf"
-SB_SNELL_USER="snell"
-SB_SNELL_GROUP="snell"
 SB_CORE_VER=""
 SNELL_V6_FALLBACK="v6.0.0"
 SNELL_RELEASE_NOTES_URL="https://kb.nssurge.com/surge-knowledge-base/release-notes/snell"
@@ -417,16 +415,6 @@ join_commas() {
     for x in "$@"; do
         ((first)) && { printf '%s' "$x"; first=0; } || printf ',\n%s' "$x"
     done
-}
-
-proc_running() {
-    local exe=$1 pid real
-    for pid in $(pgrep -f "$exe" 2>/dev/null); do
-        [[ -d /proc/$pid ]] || continue
-        real=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
-        [[ ${real% (deleted)} == "$exe" ]] && return 0
-    done
-    return 1
 }
 
 kill_by_exe() {
@@ -1116,17 +1104,6 @@ conf_port() { conf_value "$1" listen | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p'; }
 get_conf_mode() { local m; m=$(conf_value "$1" mode); printf '%s' "${m:-default}"; }
 conf_ipv6() { grep -Eq '^[[:space:]]*listen[[:space:]]*=.*(\[::\]|::0)' "$1" 2>/dev/null; }
 
-conf_set() {
-    local tmp
-    tmp=$(mktemp "${TMPDIR:-/tmp}/sb3.XXXXXX") || return 1
-    awk -v k="$2" -v v="$3" '
-        BEGIN { done = 0 }
-        $0 ~ "^[[:space:]]*" k "[[:space:]]*=" && !done { print k " = " v; done = 1; next }
-        { print }
-        END { if (!done) print k " = " v }
-    ' "$1" >"$tmp" && mv -f "$tmp" "$1"
-}
-
 get_system_dns() {
     local d=""
     [[ -f /etc/resolv.conf ]] && d=$(awk '/^nameserver/{printf "%s%s", (n++?",":""), $2}' /etc/resolv.conf)
@@ -1200,7 +1177,7 @@ snell_state() {
 repair_snell_if_needed() {
     [[ ${SNELL_INSTALLED:-0} == 1 && -f $SB_SNELL_CONF ]] || return 0
     local unit="/etc/systemd/system/${SB_SNELL_SERVICE}.service"
-    if [[ ! -f $unit ]] || grep -Eq '^(User=snell|ProtectSystem=strict|ReadOnlyPaths=)' "$unit" 2>/dev/null || ! snell_main_running; then
+    if [[ ! -f $unit ]] || grep -Eq '^(ProtectSystem=strict|ReadOnlyPaths=)' "$unit" 2>/dev/null || ! snell_main_running; then
         warn "检测到 Snell 服务需修复，正在恢复..."
         install_snell && { save_meta || true; write_outputs || true; ok "Snell 已恢复"; }
     fi
@@ -1241,7 +1218,14 @@ write_outputs() {
     local has_v4=0 has_v6=0 i port psk mode nm
     [[ -n ${IPV4:-} ]] && has_v4=1
     [[ -n ${IPV6:-} ]] && has_v6=1
-    if ((has_v4 == 0 && has_v6 == 0)) || { ! vless_enabled && ! snell_enabled; }; then
+    local argo_host="" argo_nm="" argo_params=""
+    if argo_node_enabled; then
+        if argo_quick_running && [[ -n ${ARGO_QUICK_HOST:-} ]]; then argo_host="$ARGO_QUICK_HOST"
+        elif [[ -n ${ARGO_DOMAIN:-} ]]; then argo_host="$ARGO_DOMAIN"
+        elif [[ -f $ARGO_CFG ]]; then argo_host=$(awk '/^[[:space:]]*-[[:space:]]*hostname:/{print $3; exit}' "$ARGO_CFG"); fi
+        [[ -n $argo_host ]] && argo_nm=$(argo_node_name)
+    fi
+    if ((has_v4 == 0 && has_v6 == 0)) || { ! vless_enabled && ! snell_enabled && [[ -z $argo_host ]]; }; then
         rm -f "$SB_LINKS" "$SB_CLASH" "$SB_SURGE" "$SB_CLIENT"
         return 0
     fi
@@ -1267,6 +1251,13 @@ write_outputs() {
                     snell_link "$IPV6" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}" "$(snell_node_name v6 "${SNELL_OUT_PORTS[i]}")"
                 done
             fi
+        fi
+        if [[ -n $argo_host ]]; then
+            ((has_v4 || has_v6)) && printf '\n'
+            printf '#ARGO\n'
+            argo_params="encryption=none&type=ws&host=$(urlencode "$argo_host")&path=$(urlencode "$ARGO_NODE_PATH")"
+            printf 'vless://%s@%s:443?security=tls&sni=%s&%s#%s\n' "$ARGO_NODE_UUID" "$argo_host" "$(urlencode "$argo_host")" "$argo_params" "$(urlencode "$argo_nm")"
+            printf 'vless://%s@%s:80?security=none&%s#%s\n' "$ARGO_NODE_UUID" "$argo_host" "$argo_params" "$(urlencode "${argo_nm}-80")"
         fi
     } >"$tmp" && mv -f "$tmp" "$SB_LINKS" && chmod 600 "$SB_LINKS"
 
@@ -1466,12 +1457,19 @@ ask_port() {
 }
 
 prompt_snell_dns() {
-    local v
+    local v IFS=, item ok_dns
     while :; do
         v=$(ask "Snell DNS 服务器（逗号分隔，回车用系统 DNS）" "${1:-}")
         [[ -z $v ]] && { SNELL_DNS=$(get_system_dns); return 0; }
         v="${v//[[:space:]]/}"
-        SNELL_DNS=$v; return 0
+        ok_dns=1
+        for item in $v; do
+            if ! valid_ipv4 "$item" && ! valid_ipv6 "$item"; then
+                ok_dns=0; break
+            fi
+        done
+        ((ok_dns)) && { SNELL_DNS=$v; return 0; }
+        tty_red "  DNS 格式无效，请输入逗号分隔的 IPv4/IPv6 地址"
     done
 }
 
@@ -1640,7 +1638,16 @@ modify_snell() {
         case $c in
         1) change_port SNELL_PORT "$(vless_enabled && echo "$VLESS_PORT")" both ;;
         2)
-            old=$SNELL_PSK; SNELL_PSK=$(gen_psk)
+            old=$SNELL_PSK
+            local new_psk
+            new_psk=$(ask "新 PSK（回车随机生成）" "")
+            if [[ -z $new_psk ]]; then
+                SNELL_PSK=$(gen_psk)
+            elif check_psk_for_v6 "$new_psk"; then
+                SNELL_PSK=$new_psk
+            else
+                pause; continue
+            fi
             commit_change || { SNELL_PSK=$old; restore_snell_after_failed_commit; }
             pause
             ;;
@@ -1765,12 +1772,17 @@ snell_list_users() {
 
 snell_add_user() {
     snell_enabled || { warn "请先安装 Snell"; pause; return; }
-    local port psk new_conf svc
+    local port psk new_conf svc listen
     port=$(ask_port "新用户端口" "" "$VLESS_PORT" both)
+    if [[ -f "${SB_SNELL_DIR}/snell-${port}.conf" || $port == "$SNELL_PORT" ]]; then
+        warn "端口 $port 已被现有 Snell 用户占用"; pause; return
+    fi
     psk=$(gen_psk)
     new_conf="${SB_SNELL_DIR}/snell-${port}.conf"
     svc="${SB_SNELL_SERVICE}-${port}"
-    write_snell_conf_file "$new_conf" "0.0.0.0:${port}" "$psk" "$SNELL_DNS" "$SNELL_MODE" "$SNELL_DNS_IP_PREFERENCE" || return
+    listen="0.0.0.0:${port}"
+    [[ ${SNELL_IPV6_ENABLE:-false} == true && -n ${IPV6:-} ]] && listen="0.0.0.0:${port},[::]:${port}"
+    write_snell_conf_file "$new_conf" "$listen" "$psk" "$SNELL_DNS" "$SNELL_MODE" "$SNELL_DNS_IP_PREFERENCE" || return
     write_snell_service_unit "$svc" "$new_conf" "sb3 Snell Proxy Service (Port ${port}, v6)"
     systemctl daemon-reload >/dev/null 2>&1; systemctl enable "${svc}.service" >/dev/null 2>&1 || true
     snell_restart_unit "$svc" || { unit_remove "$svc"; rm -f "$new_conf"; warn "启动失败"; pause; return; }
@@ -1786,7 +1798,7 @@ snell_delete_user() {
     user_conf="${SB_SNELL_DIR}/snell-${p}.conf"
     [[ -f $user_conf ]] || { warn "用户不存在"; pause; return; }
     svc="${SB_SNELL_SERVICE}-${p}"
-    unit_remove "$svc"; kill_by_exe "$SB_SNELL_BIN" TERM; rm -f "$user_conf"
+    unit_remove "$svc"; rm -f "$user_conf"
     close_port "$p" both; write_outputs; ok "已删除"; pause
 }
 
@@ -1827,8 +1839,9 @@ delete_all() {
         /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared /root/.config/cloudflared /usr/local/etc/cloudflared
     rm -rf "${TMPDIR:-/tmp}"/sb3.* 2>/dev/null || true
     remove_old_shortcuts
-    [[ -f /etc/iptables/rules.v4 ]] && rm -f /etc/iptables/rules.v4
-    [[ -f /etc/iptables/rules.v6 ]] && rm -f /etc/iptables/rules.v6
+    [[ -f $SB_DIR/.fw_iptables_v4_created ]] && rm -f /etc/iptables/rules.v4
+    [[ -f $SB_DIR/.fw_iptables_v6_created ]] && rm -f /etc/iptables/rules.v6
+    [[ -f $SB_DIR/.fw_iptables_dir_created ]] && rmdir /etc/iptables 2>/dev/null || true
     local self; self=$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-$0}")
     rm -f -- "$self" /root/sb3.sh /tmp/sb3.sh "$PWD/sb3.sh" 2>/dev/null || true
     ok "卸载完成"

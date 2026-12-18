@@ -1588,6 +1588,8 @@ install_snell_binary() {
     if ! unzip -p "$zip" snell-server >"$tmp_dir/snell-server" 2>/dev/null || [[ ! -s $tmp_dir/snell-server ]]; then
         rm -rf "$tmp_dir"; warn "Snell 压缩包解压失败"; return 1
     fi
+    # unzip -p 写出的文件没有执行位，校验前先补上
+    chmod 755 "$tmp_dir/snell-server" || { rm -rf "$tmp_dir"; warn "Snell 程序权限设置失败"; return 1; }
     snell_binary_runnable "$tmp_dir/snell-server" || { rm -rf "$tmp_dir"; return 1; }
     mkdir -p "$SB_DIR/bin"
     staged="$SB_SNELL_BIN.new.$$"

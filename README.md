@@ -11,64 +11,15 @@ sb3 以 sb2 为主干，合并了 my-snell 的 Snell v6 安装与管理能力，
 - 安装过程只显示简短结果（`Vless 安装完成`、`Snell 安装完成`），不再刷屏输出配置
 - 创建 Snell 前检查 IPv6；不可用时提示 `IPv6 不可用，跳过 IPv6 节点创建`，只创建 IPv4 节点
 - 菜单内置 Snell 多用户、修改配置、状态/重启、Argo 管理
-- `88. 删除脚本` 会彻底清理脚本产生的服务、程序、配置、防火墙放行、系统用户、临时文件、快捷命令和脚本自身
+- `88. 删除脚本` 会彻底清理脚本产生的服务、程序、配置、防火墙放行、旧版遗留系统用户、临时文件、快捷命令和脚本自身
 
-## v2.2.4 修复后台 worker 自检误判（关键）
+## v2.3.0 简洁快速与 Snell 启动修复
 
-v2.2.2 / v2.2.3 出现了一个后台模式特有的逻辑错误：worker 启动后会写入自己的 PID 到 `install-worker.pid`，随后进入安装函数时又把该 PID 当作“已有另一个 worker 在运行”，于是直接返回成功但实际没有安装。这会导致 `sb3` 反复重新进入安装、反复询问 Snell 参数。
-
-- **worker 跳过“已有后台进程”自检**：只有前台/普通 `sb3` 调用检查现有 worker，worker 自身（`SB_WORKER=1`）不会被自己的 PID 文件拦截
-- **失败不再伪装成成功**：如果 Snell 安装失败（在支持 Snell 的 Debian/Ubuntu systemd 环境），安装函数现在返回非 0；后台 `install.exit` 会记录非 0，前台跟随日志会显示“后台安装失败（退出码 ...）”，不会再说“后台安装完成”
-- **阶段名改为“安装流程结束”**：避免失败时仍出现“完成”字样
-- 之前已经写入的 `/etc/sb3/meta.conf`、已下载的 `/etc/sb3/.cache` 都可以复用；升级到 v2.2.4 后重新运行即可正常续装
-
-## v2.2.3 后台运行保护补充
-
-- 后台 worker 仍在运行时，直接输入 `sb3`、`bash sb3.sh` 或 `sb3 --install` 都会先检测到现有 worker 并跟随日志，不会进入菜单误操作或启动第二份安装；`sb3 --doctor` 和 `sb3 --version` 始终可用
-
-## v2.2.2 后台独立会话安装（防止 SSH / NAT 控制台断开导致安装被杀）
-
-真实 NAT 机日志显示进度条已到 100%，随后出现 `[console disconnected]`，重连后安装状态仍是“尚未安装”——下载期间终端会话断开，前台进程被一起终止。
-
-- **参数仍在前台交互收集**：端口、SNI、Snell DNS/模式/IPv6 等询问照旧，参数和公网 IP 会先写入 `/etc/sb3/meta.conf`
-- **耗时安装自动转入独立后台会话**：参数收完后用 `setsid + nohup` 启动 `/etc/sb3/sb3.sh --install-worker`，标准输入输出全部重定向到日志，不再依附当前 SSH/网页控制台；前台只负责跟随显示后台日志，控制台断开不会影响下载与安装
-- **断线重连后这样查看**
-
-  ```bash
-  tail -f /etc/sb3/log/install-console.log   # 后台实时输出（worker 中启用进度条）
-  sb3 --doctor                               # 查看后台进程 PID、退出码、日志末尾及安装状态
-  ```
-
-  安装完成后直接输入 `sb3` 进入主菜单；如果后台进程失败，`install.exit` 与 `install-console.log` 会记录退出码和错误信息。
-- **防止重复安装 / 配置竞争**：后台 worker 存活期间，重新运行 `sb3`、`bash sb3.sh`、`sb3 --install` 不会再次询问、进入菜单或覆盖配置，只会提示已有进程并跟随现有日志；重复启动守护在 `install-worker.pid` 上
-- **断点仍在**：worker 被终止（OOM、宿主强制杀进程、整机重启）时，`/etc/sb3/.cache` 中已下载字节保留；重新运行同一命令即可续传
-- **调试时可留前台**：`SB_FOREGROUND=1 bash sb3.sh --install` 可关闭自动后台化，让整个安装留在当前终端运行
-
-> 如果 NAT 服务商在控制台断开时会直接暂停/销毁整台容器，而非只杀掉 SSH 会话，后台进程同样无法跨容器停机存活；重新连接后启动容器并再次运行安装命令，仍会从缓存断点继续。参数收集阶段（探测公网 IP、等待输入）尚未进入后台，若经常在此阶段掉线，建议改用稳定的 SSH 客户端连接后再执行。
-
-## v2.2.1 下载阶段修复
-
-针对真实 NAT 机的自检结果（Debian 13、systemd、128MB 内存、IPv4/IPv6、GitHub/Snell 源正常，但安装日志多次停在 sing-box 下载阶段且没有进度）：
-
-- **下载优先走 IPv4 + HTTP/1.1**：部分 NAT / IPv6 隧道的 IPv6 出口慢速或 HTTP/2 连接卡顿，sing-box、Snell 安装包下载现优先 IPv4 与 HTTP/1.1；IPv4 完全不可达（curl 6/7）时自动回退到系统默认网络
-- **终端实时进度条**：交互终端的下载使用 `curl --progress-bar`，可以直接看到已下载大小、百分比、速度和剩余时间；非交互重定向时保持安静，阶段仍写入 `install.log`
-- **中断原因落日志**：Ctrl-C / SSH 断开（HUP）/ TERM 会向 `/etc/sb3/log/install.log` 写入“安装被中断，已保留下载断点；重新运行同一命令可继续”，不再出现无说明的静默退出；断点文件仍保留供续传（SIGKILL / OOM 无法被捕获，但日志会停在最后阶段）
-- **自检直接测试真实安装包**：`--doctor` 现在会以 Range 请求实测 sing-box Release 资源域，显示 HTTP 状态、首段下载字节数、耗时和速度，不再只测试 `github.com` 首页连通性
-
-如果上一次安装停在下载阶段：**直接重新运行 `SB_DOWNLOAD_TIMEOUT=1800 bash sb3.sh`**，不需要删除 `/etc/sb3/.cache`；脚本会优先 IPv4 续传并显示进度条。
-
-> 当前内置的 sing-box v1.14.9 `linux-amd64` 安装包约 32MB。NAT 机带宽较小时下载需要几分钟是正常的，请以终端进度条显示的实时速度为准；即使本次没下完，下次重跑也会从断点继续。`--doctor` 的“sing-box 安装包实测”几秒钟就能测出当前线路的真实速度。
-
-## v2.2.0 NAT / 弱网小机强化
-
-- **安装不再像卡死**：只增加少量简短阶段提示（环境检查、下载、创建服务等），同时写入 `/etc/sb3/log/install.log`；即使 SSH 断开或进程被终止，也能从日志看到最后执行到哪一步
-- **下载可断点续传**：sing-box 与 Snell 安装包下载到 `/etc/sb3/.cache`，遇到断网、超时或进程被终止时保留未完成文件；重新运行 `bash sb3.sh` 或 `sb3 --install` 会从已下载字节继续，不再从头重下
-- **硬超时与低速保护**：所有下载都有总超时与连接超时；连续 30 秒速度低于约 512B/s 会自动中止并保留断点，避免无限挂起。可用环境变量调整：`SB_DOWNLOAD_TIMEOUT`（sing-box，默认 900 秒）、`SB_SNELL_DOWNLOAD_TIMEOUT`（Snell，默认 600 秒）
-- **减少解压依赖**：Snell 压缩包优先用现有 `unzip`，没有时依次尝试 `python3` zipfile、`bsdtar`、`busybox unzip`，都没有才自动安装 `unzip`；不再为解压强制走一遍较重的装包流程
-- **apt 不再无限等待**：自动安装依赖时会给 apt 设置锁等待上限与命令超时，并提示正在安装缺失依赖；apt 安装/更新分别可用 `SB_APT_TIMEOUT`（默认 300 秒）和 `SB_APT_UPDATE_TIMEOUT`（默认 180 秒）调整
-- **低内存保护**：当检测到总内存低于 512MB 时，自动按内存的四分之一为 Go 版 `sing-box`（Vless 与 Argo 节点服务）设置 `GOMEMLIMIT`（下限 24MiB、上限 128MiB，例如 128MB 机器为 32MiB），降低运行中被 OOM 终止的概率；不会给 Snell 或其他进程强加内存限制
-- **内置自检**：新增 `sb3 --doctor` / `bash sb3.sh --doctor`，不改动系统，输出系统/架构/初始化方式、内存、磁盘、解压与下载工具、GitHub / Snell 源连通性、IPv4 / IPv6 出口探测以及最近安装阶段日志
-- 需要更安静的输出时可在命令前加 `SB_QUIET=1`：只隐藏阶段提示，最终安装结果和错误仍会显示，阶段日志仍会记录
+- **首次运行即完成全部流程**：安装完成后直接显示分享链接和文件位置，并自动进入主菜单，不需要再次输入 `sb3`
+- **精简安装流程**：只保留必要的简短状态提示，全过程简洁快速
+- **修复 Snell 启动失败**：Snell 改由最小化 systemd 服务以 root 直接运行，不再依赖 `snell` 系统用户、`ProtectSystem=strict`、`ProtectHome`、能力集等容易在 NAT 小机/容器上导致启动失败的沙箱选项；配置文件权限保持 `600`
+- **启动校验与自动回退**：Snell 安装后会实际检查服务状态与端口监听；如果双栈监听启动失败，自动回退为仅 IPv4 监听并重试；仍失败时输出最近 8 行 journal 日志便于定位
+- **自动修复旧服务**：如果检测到旧版遗留的 Snell 服务配置或 Snell 已停止，运行 `sb3` 时会自动重写服务配置并恢复运行
 
 ## v2.1.0 性能优化（适配低配置 VPS）
 
@@ -93,18 +44,17 @@ bash sb3.sh
 
 如果已经是 root，可以直接 `bash sb3.sh`；否则使用 `sudo bash sb3.sh`。
 
-安装完成后，在终端输入：
+首次运行安装完成后，脚本会自动展示分享链接和文件位置，并直接进入主菜单，无需再次输入 `sb3`。之后需要管理时再在终端输入：
 
 ```bash
 sb3
 ```
 
-即可进入主菜单。脚本同时支持：
+脚本同时支持：
 
 ```bash
 sb3 --version        # 查看脚本版本
 sb3 --install        # 保留现有端口和凭据，修复 / 重装服务
-sb3 --doctor         # 环境、网络连通性与最近安装阶段自检
 ```
 
 > 如果服务器上还装有旧版 sb2 或 my-snell，请先用旧脚本自带的卸载功能清理旧版本，再安装 sb3。sb3 使用独立的 `/etc/sb3`、服务名 `sb3*` 和 `sb3` 命令，不会自动迁移或清理旧版本。
@@ -121,15 +71,20 @@ sb3 --doctor         # 环境、网络连通性与最近安装阶段自检
 6. Snell 加密模式：`default`（默认，推荐）/ `unshaped` / `unsafe-raw`
 7. Snell DNS 解析偏好：`default`（默认）/ `prefer-ipv4` / `prefer-ipv6` / `ipv4-only` / `ipv6-only`
 
-参数确认后会先创建 Vless，再创建 Snell。安装结束只显示：
+参数确认后会先创建 Vless，再创建 Snell。安装结束显示：
 
 ```text
 Vless 安装完成
 Snell 安装完成
-sb3 安装完成，输入 sb3 进入主菜单
+sb3 安装完成
+========== 分享链接 ==========
+vless://...
+snell://...
+========== 文件位置 ==========
+...
 ```
 
-完整分享链接、客户端文件和运行状态可在主菜单 `2. 配置信息` 查看。
+随后直接进入主菜单，无需再次输入 `sb3`；完整分享链接、客户端文件和运行状态也可随时在主菜单 `2. 配置信息` 查看。
 
 ## 主菜单
 
@@ -148,7 +103,7 @@ sb3 安装完成，输入 sb3 进入主菜单
   - Snell：修改主用户端口、PSK、DNS、加密模式，开关 IPv6 监听
   - Snell 修改失败时自动回滚配置并重启旧配置
 - **4. 增删配置**：单独添加/删除 Vless，或添加/删除 Snell
-  - 删除 Snell 会同时删除其全部多用户配置、服务、配置目录和脚本创建的 `snell` 系统用户
+  - 删除 Snell 会同时删除其全部多用户配置、服务与配置目录
   - 两种协议都删除后，节点输出文件会被清理
 - **5. 重新生成配置**：重新生成 Vless 的 UUID / REALITY 密钥以及 Snell 主用户的 PSK，端口不变；Snell 多用户各自的 PSK 不变
 - **6. Argo 管理**：快速隧道、固定隧道、状态/启停、删除隧道、卸载 Argo
@@ -174,11 +129,10 @@ sb3 安装完成，输入 sb3 进入主菜单
 | `/etc/sb3/sing-box.json` | sing-box 客户端配置，同一份 `outbounds` 同时包含 Vless 和 Snell |
 | `/etc/sb3/clash.yaml` | mihomo / Clash Meta 客户端配置，同一份 `proxies` 同时包含 Vless 和 Snell |
 | `/etc/sb3/surge.conf` | Surge 附赠导出，只列出 Snell 节点（Surge 语法与 YAML/JSON 不同） |
-| `/etc/sb3/.cache/` | sing-box / Snell 安装包下载缓存与断点文件；安装成功自动删除，失败则保留供下次续传，卸载时随 `/etc/sb3` 一起清理 |
 | `/etc/sb3/argo-node.json` | Argo 本地 WS 入站配置 |
 | `/etc/sb3/argo.yml` | Argo 固定隧道配置（仅固定隧道模式） |
 | `/etc/sb3/argo-links.txt` | Argo 节点分享链接（TLS 443 与非 TLS 80 备用） |
-| `/etc/sb3/log/` | Vless / Argo 日志与最近的安装阶段记录 `install.log` |
+| `/etc/sb3/log/` | Vless / Argo 日志 |
 
 快捷命令：`/usr/local/bin/sb3`（符号链接，指向 `/etc/sb3/sb3.sh`）。
 
@@ -187,8 +141,8 @@ sb3 安装完成，输入 sb3 进入主菜单
 | 服务 | 说明 |
 | --- | --- |
 | `sb3.service` | Vless（sing-box，root 运行） |
-| `sb3-snell.service` | Snell 主用户（`snell` 系统用户运行） |
-| `sb3-snell-<端口>.service` | Snell 多用户（每个用户独立服务，同一 `snell` 用户运行） |
+| `sb3-snell.service` | Snell 主用户（最小化 systemd 服务，root 运行） |
+| `sb3-snell-<端口>.service` | Snell 多用户（每个用户独立服务，root 运行） |
 | `sb3-argo.service` | Argo 固定隧道 |
 | `sb3-argo-node.service` | Argo 本地 WS 节点 |
 
@@ -240,7 +194,7 @@ jp-Snell-v6-55302
 - 服务端 `mode` 与客户端 `mode` 必须一致
 - PSK 长度要求 12 到 255 字节，默认生成 24 位随机字母数字 PSK；修改时不允许包含双引号或反斜杠，以保证 JSON/YAML 导出合法
 - DNS 解析偏好可选 `default` / `prefer-ipv4` / `prefer-ipv6` / `ipv4-only` / `ipv6-only`
-- Snell 服务以独立 `snell` 系统用户运行，systemd 单元启用 `NoNewPrivileges`、`ProtectSystem=strict`、`ProtectHome`、只读配置目录、能力集仅保留 `CAP_NET_BIND_SERVICE` 等限制
+- Snell 服务由最小化 systemd 单元以 root 运行，配置目录 `/etc/sb3/snell` 权限 `700`、配置文件权限 `600`；这是为了兼容 NAT 小机/容器环境而优先保证可启动性，不再启用旧的 `snell` 用户与严格沙箱
 - 安装 Snell 时会自动匹配 `x86_64` / `aarch64`，优先从官方发布说明解析最新 v6 版本，失败时回退到 `v6.0.0`
 - 脚本会在缺失时尝试自动安装 `unzip` 用来解压官方 Snell 压缩包
 
@@ -285,7 +239,7 @@ jp-Snell-v6-55302
 - 删除 Vless / Snell / Argo 程序与配置：`/etc/sb3` 全部内容、`/var/log/sb3`
 - 删除 Argo / cloudflared 登录与凭据：`/root/.cloudflared`、`/etc/cloudflared`、`/root/.cache/cloudflared`、`/root/.config/cloudflared`、`/usr/local/etc/cloudflared`
 - 删除脚本自己创建的防火墙持久化文件（仅当安装前不存在、由本脚本新建时）和临时启用的 nftables 服务状态
-- 删除脚本创建的 `snell` 系统用户、用户组及邮件文件（仅当它们由本脚本创建；安装前已有的同名账号不会删除）
+- 清理旧版脚本曾创建的 `snell` 系统用户、用户组及邮件文件（仅当存在创建标记时；安装前已有的同名账号不会删除）
 - 删除 `/usr/local/bin/sb3`、`/usr/bin/sb3`、`/usr/local/bin/sb3.sh` 快捷命令/副本
 - 删除 `/root/sb3.sh`、`/tmp/sb3.sh`、当前目录下的 `sb3.sh` 副本，以及正在运行的脚本自身（无论从哪个路径启动）
 - 删除脚本产生的临时文件与安装中断残留：`/tmp/sb3.*`（包括下载/解压目录、更新临时文件）
@@ -294,20 +248,6 @@ jp-Snell-v6-55302
 > 只卸载 sb3。旧版 sb2 / my-snell 的文件、服务和命令不属于 sb3 产生的内容，不会被清理；如需清理请使用对应旧脚本。
 
 ## 常见问题
-
-### 安装卡住、很慢或被终止怎么办
-
-1. 另开一个 SSH 窗口查看安装到了哪一步：
-
-   ```bash
-   tail -n 30 /etc/sb3/log/install.log
-   ```
-
-   也可以先运行 `sb3 --doctor`（尚未安装时用 `bash sb3.sh --doctor`）查看内存、磁盘、解压工具、GitHub / Snell 源连通性和最近日志。
-2. 如果停在下载：直接重新运行 `bash sb3.sh` 或 `sb3 --install`，会自动从 `/etc/sb3/.cache` 里保留的断点继续；已安装好的 sing-box / Snell 二进制会跳过，不会重复下载。网络特别慢时可用 `SB_DOWNLOAD_TIMEOUT=1800 bash sb3.sh` 放宽超时。
-3. 如果提示 GitHub 或 Snell 源不通：先确认服务器能访问对应下载源（`sb3 --doctor`），或改善网络后重跑；脚本会保留已下载的字节。
-4. 如果日志停在“安装缺失依赖”：通常是 apt 源慢或被其他 apt 进程占用。脚本已把锁等待限制在 60 秒并为安装/更新设置超时；也可以提前手动安装 `curl tar unzip ca-certificates iproute2` 后重跑。
-5. 如果进程被系统直接 `Killed`：多为小内存 VPS 触发 OOM。v2.2.0 会对小于 512MB 内存的机器自动为 sing-box 启用 `GOMEMLIMIT`；如仍被杀，可先关闭其他占用内存的程序、增加 swap 或升级内存后再安装。
 
 ### Snell 启动失败怎么排查
 

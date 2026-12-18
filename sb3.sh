@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.2.4"
+SB_VER="v2.3.0"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -19,8 +19,6 @@ SB_CLASH="$SB_DIR/clash.yaml"
 SB_CLIENT="$SB_DIR/sing-box.json"
 SB_SURGE="$SB_DIR/surge.conf"
 SB_LOG="$SB_DIR/log"
-SB_INSTALL_LOG="$SB_LOG/install.log"
-SB_CACHE_DIR="$SB_DIR/.cache"
 SB_BIN="/usr/local/bin/sb3"
 SB_SERVICE="sb3"
 SB_SNELL_SERVICE="sb3-snell"
@@ -34,8 +32,6 @@ SB_SNELL_CONF="$SB_SNELL_DIR/snell-main.conf"
 SB_SNELL_USER="snell"
 SB_SNELL_GROUP="snell"
 SB_CORE_VER=""
-SB_GOMEMLIMIT=""
-SB_MEM_TOTAL_MB=0
 SNELL_V6_FALLBACK="v6.0.0"
 SNELL_RELEASE_NOTES_URL="https://kb.nssurge.com/surge-knowledge-base/release-notes/snell"
 SNELL_RELEASE_NOTES_URL_ZH="https://kb.nssurge.com/surge-knowledge-base/zh/release-notes/snell"
@@ -93,15 +89,6 @@ err() {
 info() { echo -e "${C_CYAN}$*${C_END}"; }
 ok() { echo -e "${C_GREEN}$*${C_END}"; }
 warn() { echo -e "${C_YELLOW}$*${C_END}"; }
-
-# 简短阶段提示同时写入安装日志；被 OOM/断网终止后可据此定位并续跑
-mark() {
-    local msg="$*"
-    if [[ -d $SB_LOG ]]; then
-        printf '%s %s\n' "$(date '+%F %T')" "$msg" >>"$SB_INSTALL_LOG" 2>/dev/null || true
-    fi
-    [[ ${SB_QUIET:-0} == 1 ]] || info "$msg"
-}
 
 pause() {
     echo
@@ -188,42 +175,26 @@ detect_pm() {
     done
 }
 
-run_with_timeout() {
-    local seconds=$1
-    shift
-    if command -v timeout >/dev/null 2>&1; then
-        timeout "$seconds" "$@"
-    else
-        "$@"
-    fi
-}
-
 pkg_install() {
     [[ $PM ]] || err "未找到可用的包管理器"
-    local apt_opts=(-o DPkg::Lock::Timeout=60 -o Dpkg::Use-Pty=0)
-    local apt_env=(env DEBIAN_FRONTEND=noninteractive APT_LISTCHANGES_FRONTEND=none)
     case $PM in
     apt-get)
-        if run_with_timeout "${SB_APT_TIMEOUT:-300}" "${apt_env[@]}" apt-get "${apt_opts[@]}" \
-            install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
+        if DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null 2>&1; then
             return 0
         fi
-        mark "依赖安装未完成，正在更新软件源索引后重试..."
-        run_with_timeout "${SB_APT_UPDATE_TIMEOUT:-180}" "${apt_env[@]}" apt-get "${apt_opts[@]}" \
-            update -qq >/dev/null 2>&1 || return 1
-        run_with_timeout "${SB_APT_TIMEOUT:-300}" "${apt_env[@]}" apt-get "${apt_opts[@]}" \
-            install -y -qq --no-install-recommends "$@" >/dev/null 2>&1
+        apt-get update -qq >/dev/null 2>&1
+        DEBIAN_FRONTEND=noninteractive apt-get install -y -qq --no-install-recommends "$@" >/dev/null 2>&1
         ;;
     dnf | yum)
-        run_with_timeout "${SB_APT_TIMEOUT:-300}" "$PM" install -y "$@" >/dev/null 2>&1
+        "$PM" install -y "$@" >/dev/null 2>&1
         ;;
     zypper)
-        run_with_timeout "${SB_APT_TIMEOUT:-300}" zypper --non-interactive install -y "$@" >/dev/null 2>&1
+        zypper --non-interactive install -y "$@" >/dev/null 2>&1
         ;;
     apk)
-        run_with_timeout "${SB_APT_TIMEOUT:-300}" apk add "$@" >/dev/null 2>&1 && return 0
-        run_with_timeout "${SB_APT_UPDATE_TIMEOUT:-180}" apk update >/dev/null 2>&1 || return 1
-        run_with_timeout "${SB_APT_TIMEOUT:-300}" apk add "$@" >/dev/null 2>&1
+        apk add "$@" >/dev/null 2>&1 && return 0
+        apk update >/dev/null 2>&1
+        apk add "$@" >/dev/null 2>&1
         ;;
     esac
 }
@@ -243,7 +214,6 @@ ensure_deps() {
         need+=(ca-certificates)
     fi
     if [[ ${#need[@]} -gt 0 ]]; then
-        mark "正在安装缺失依赖: ${need[*]}（可能需要几十秒）..."
         pkg_install "${need[@]}" || err "依赖安装失败，请手动安装: ${need[*]}"
     fi
     command -v curl >/dev/null 2>&1 || err "缺少 curl"
@@ -259,24 +229,6 @@ detect_arch() {
     esac
 }
 
-# 小于 512MB 内存的机器给 Go 版 sing-box 设置软内存上限，降低被 OOM 终止的概率
-detect_memory_profile() {
-    local meminfo="${1:-/proc/meminfo}" kb="" limit
-    SB_GOMEMLIMIT=""
-    SB_MEM_TOTAL_MB=0
-    [[ -r $meminfo ]] || return 0
-    kb=$(awk '/^MemTotal:/{print $2; exit}' "$meminfo" 2>/dev/null) || kb=""
-    [[ $kb =~ ^[0-9]+$ ]] || return 0
-    SB_MEM_TOTAL_MB=$((kb / 1024))
-    if ((SB_MEM_TOTAL_MB > 0 && SB_MEM_TOTAL_MB < 512)); then
-        limit=$((SB_MEM_TOTAL_MB / 4))
-        ((limit < 24)) && limit=24
-        ((limit > 128)) && limit=128
-        SB_GOMEMLIMIT="${limit}MiB"
-    fi
-    return 0
-}
-
 detect_init() {
     if command -v systemctl >/dev/null 2>&1; then
         INIT=systemd
@@ -290,93 +242,38 @@ detect_init() {
 # ---------------------------------------------------------------- 下载 / 安装
 http_get() {
     local url=$1 out=${2:-}
-    local opts=(--retry 2 --retry-delay 2 --connect-timeout 10 --max-time "${SB_DOWNLOAD_TIMEOUT:-900}" --speed-time 30 --speed-limit 512)
     if [[ $out ]]; then
-        curl -fsSL "${opts[@]}" -o "$out" "$url"
+        curl -fsSL --retry 3 --connect-timeout 15 -o "$out" "$url"
     else
-        curl -fsSL "${opts[@]}" "$url"
+        curl -fsSL --retry 3 --connect-timeout 15 "$url"
     fi
 }
 
 fetch_script() {
     local out=$1
-    if curl -fsSL --compressed --retry 2 --retry-delay 2 --connect-timeout 8 --max-time 60 \
+    if curl -fsSL --retry 2 --connect-timeout 15 \
         -H "Accept: application/vnd.github.raw" \
         -H "User-Agent: sb3-script" \
         "$SB_API" -o "$out"; then
         return 0
     fi
-    curl -fsSL --compressed --retry 2 --retry-delay 2 --connect-timeout 8 --max-time 60 \
-        -o "$out" "${SB_RAW}?v=$(date +%s)"
-}
-
-# 带硬超时、低速保护、失败保留断点的下载；重跑同一命令即可续传
-download_file() {
-    local url=$1 out=$2 label=$3 max_time=${4:-${SB_DOWNLOAD_TIMEOUT:-900}}
-    local rc attempt_fresh=0 tty_progress=0
-    local -a resume_args=()
-    local -a net_args=(-4)
-    local -a progress_args=(--no-progress-meter)
-    if [[ -t 2 || ${SB_FORCE_PROGRESS:-0} == 1 ]]; then
-        tty_progress=1
-        progress_args=(--progress-bar)
-    fi
-    mkdir -p "$(dirname "$out")" || return 1
-    while :; do
-        resume_args=()
-        if [[ -s $out ]]; then
-            resume_args=(-C -)
-            mark "检测到未完成的${label}下载，正在断点续传..."
-        else
-            mark "正在下载${label}（超时 ${max_time}s；中断后重跑可续传）..."
-        fi
-        # 优先 IPv4 + HTTP/1.1，避开部分 NAT/隧道 IPv6 慢速或 HTTP/2 卡顿
-        local -a curl_args=(-fL --http1.1 --retry 3 --retry-delay 2 --retry-max-time "$max_time"
-            --connect-timeout 10 --max-time "$max_time" --speed-time 30 --speed-limit 512
-            "${net_args[@]}" "${progress_args[@]}" "${resume_args[@]}" -o "$out" "$url")
-        if ((tty_progress)); then
-            curl "${curl_args[@]}" >/dev/null
-        else
-            curl "${curl_args[@]}" >/dev/null 2>&1
-        fi
-        rc=$?
-        ((rc == 0)) && return 0
-        # 6/7 通常是 IPv4 不可达；自动回退到系统默认网络（含纯 IPv6 环境）
-        if ((rc == 6 || rc == 7)) && ((${#net_args[@]} > 0)); then
-            warn "IPv4 下载连接失败，改走系统默认网络重试..."
-            net_args=()
-            continue
-        fi
-        # 33/36 表示服务器不支持该 Range 续传，删除残余后本次从头重下一次
-        if ((${#resume_args[@]} > 0)) && ((rc == 33 || rc == 36)) && ((attempt_fresh == 0)); then
-            warn "${label} 的断点续传不被服务器支持，改为重新下载..."
-            rm -f "$out"
-            attempt_fresh=1
-            continue
-        fi
-        return 1
-    done
+    curl -fsSL --retry 3 --connect-timeout 15 -o "$out" "${SB_RAW}?v=$(date +%s)"
 }
 
 install_core() {
-    local ver tmp url libc="" cache="" need_download=1
+    local ver tmp url libc=""
     ver=$SB_CORE_FALLBACK
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || err "mktemp 失败"
     [[ $PM == apk ]] && libc="-musl"
     url="https://github.com/SagerNet/sing-box/releases/download/${ver}/sing-box-${ver#v}-linux-${ARCH}${libc}.tar.gz"
-    cache="$SB_CACHE_DIR/sing-box-${ver#v}-linux-${ARCH}${libc}.tar.gz"
-    if [[ -s $cache ]] && tar -tzf "$cache" >/dev/null 2>&1; then
-        need_download=0
-        mark "复用已下载完整的 sing-box 安装包..."
-    fi
-    if ((need_download)) && ! download_file "$url" "$cache" "sing-box ${ver} (${ARCH}${libc})" "${SB_DOWNLOAD_TIMEOUT:-900}"; then
-        err "sing-box 下载失败；未完成文件已保留，重新运行脚本会尝试断点续传"
-    fi
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || err "mktemp 失败"
-    if ! tar -xzf "$cache" -C "$tmp" --strip-components=1; then
+    if ! http_get "$url" "$tmp/core.tar.gz"; then
         rm -rf "$tmp"
-        rm -f "$cache"
-        err "解压 sing-box 失败，已清理损坏的缓存，请重新运行"
+        err "sing-box 下载失败: $url"
     fi
+    tar -xzf "$tmp/core.tar.gz" -C "$tmp" --strip-components=1 || {
+        rm -rf "$tmp"
+        err "解压 sing-box 失败"
+    }
     mkdir -p "$SB_DIR/bin"
     mv -f "$tmp/sing-box" "$SB_CORE" || {
         rm -rf "$tmp"
@@ -384,8 +281,6 @@ install_core() {
     }
     chmod 755 "$SB_CORE"
     rm -rf "$tmp"
-    rm -f "$cache"
-    rmdir "$SB_CACHE_DIR" 2>/dev/null || true
     "$SB_CORE" version >/dev/null 2>&1 || err "sing-box 无法运行"
 }
 
@@ -500,7 +395,6 @@ fetch_geo() {
 refresh_ips() {
     local tmp p4 p6 geo probe_v6=1 v6addrs=""
     IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
-    mark "正在探测公网 IP（IPv4 / IPv6 并行）..."
     # 本机根本没有全局 IPv6 地址时直接跳过 v6 外网探测，不浪费超时等待
     if command -v ip >/dev/null 2>&1; then
         v6addrs=$(ip -6 addr show scope global 2>/dev/null) || v6addrs=""
@@ -870,12 +764,6 @@ unit_remove_flush() {
 }
 
 install_vless_service() {
-    detect_memory_profile
-    local goenv="" goenv_rc=""
-    if [[ -n $SB_GOMEMLIMIT ]]; then
-        goenv="Environment=GOMEMLIMIT=$SB_GOMEMLIMIT"
-        goenv_rc="export GOMEMLIMIT=$SB_GOMEMLIMIT"
-    fi
     case $INIT in
     systemd)
         cat >"/etc/systemd/system/${SB_SERVICE}.service" <<EOF
@@ -887,7 +775,6 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-${goenv}
 ExecStart=$SB_CORE run -c $SB_CONFIG
 Restart=on-failure
 RestartSec=3
@@ -907,7 +794,6 @@ EOF
 
 name="$SB_SERVICE"
 description="sb3 (sing-box)"
-${goenv_rc}
 
 command="$SB_CORE"
 command_args="run -c $SB_CONFIG"
@@ -1226,12 +1112,6 @@ EOF
 }
 
 install_argo_node_service() {
-    detect_memory_profile
-    local goenv="" goenv_rc=""
-    if [[ -n $SB_GOMEMLIMIT ]]; then
-        goenv="Environment=GOMEMLIMIT=$SB_GOMEMLIMIT"
-        goenv_rc="export GOMEMLIMIT=$SB_GOMEMLIMIT"
-    fi
     case $INIT in
     systemd)
         cat >"/etc/systemd/system/${SB_ARGO_NODE_SERVICE}.service" <<EOF
@@ -1243,7 +1123,6 @@ Wants=network-online.target
 [Service]
 Type=simple
 User=root
-${goenv}
 ExecStart=$SB_CORE run -c $ARGO_NODE_CONFIG
 Restart=on-failure
 RestartSec=3
@@ -1263,7 +1142,6 @@ EOF
 
 name="$SB_ARGO_NODE_SERVICE"
 description="sb3 argo node (sing-box)"
-${goenv_rc}
 
 command="$SB_CORE"
 command_args="run -c $ARGO_NODE_CONFIG"
@@ -1913,82 +1791,42 @@ snell_download_url_for() {
     esac
 }
 
-# 低配机尽量不装包：已有 unzip / Python / bsdtar / busybox 时直接解压
-snell_has_extractor() {
-    command -v unzip >/dev/null 2>&1 && return 0
-    if command -v python3 >/dev/null 2>&1 && python3 -c 'import zipfile' >/dev/null 2>&1; then
-        return 0
-    fi
-    command -v bsdtar >/dev/null 2>&1 && return 0
-    if command -v busybox >/dev/null 2>&1 && busybox --list 2>/dev/null | grep -qx unzip; then
-        return 0
-    fi
-    return 1
-}
-
-snell_extract_binary() {
-    local zip=$1 out=$2
-    if command -v unzip >/dev/null 2>&1; then
-        unzip -p "$zip" snell-server >"$out" 2>/dev/null
-    elif command -v python3 >/dev/null 2>&1; then
-        python3 -c 'import sys, zipfile, shutil; src = zipfile.ZipFile(sys.argv[1]).open("snell-server"); shutil.copyfileobj(src, sys.stdout.buffer, 262144)' \
-            "$zip" >"$out" 2>/dev/null
-    elif command -v bsdtar >/dev/null 2>&1; then
-        bsdtar -xOf "$zip" snell-server >"$out" 2>/dev/null
-    elif command -v busybox >/dev/null 2>&1; then
-        busybox unzip -p "$zip" snell-server >"$out" 2>/dev/null
-    else
-        return 127
-    fi
-}
-
 install_snell_binary() {
-    local resolved url tmp_dir zip cache ver_out="" arch
+    local resolved url tmp_dir zip ver_out=""
     if [[ -x $SB_SNELL_BIN ]]; then
         ver_out=$("$SB_SNELL_BIN" --v 2>&1) || ver_out=""
         [[ ${ver_out,,} == *v6* ]] && return 0
     fi
-    if ! snell_has_extractor; then
-        mark "缺少解压工具，正在安装 unzip（也可预先安装 python3/busybox 避免装包）..."
+    if ! command -v unzip >/dev/null 2>&1; then
         pkg_install unzip >/dev/null 2>&1 || {
             warn "缺少 unzip，无法解压 Snell"
             return 1
         }
     fi
-    if ! snell_has_extractor; then
-        warn "缺少解压工具（unzip/python3/bsdtar/busybox），无法解压 Snell"
+    command -v unzip >/dev/null 2>&1 || {
+        warn "缺少 unzip，无法解压 Snell"
         return 1
-    fi
+    }
     resolved=$(get_latest_snell_v6_version)
     url=$(snell_download_url_for "$resolved") || return 1
-    arch=$(uname -m)
-    cache="$SB_CACHE_DIR/snell-server-${resolved}-${arch}.zip"
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || {
         warn "创建临时目录失败"
         return 1
     }
-    # 上次已下载完但未安装的完整压缩包可直接复用；残缺包交给 download_file 续传
-    if [[ -s $cache ]] && snell_extract_binary "$cache" "$tmp_dir/snell-server" &&
-        [[ -s $tmp_dir/snell-server ]]; then
-        mark "复用已下载完整的 Snell 安装包..."
-    else
-        rm -f "$tmp_dir/snell-server"
-        if ! download_file "$url" "$cache" "Snell v6 ${resolved} (${arch})" "${SB_SNELL_DOWNLOAD_TIMEOUT:-600}"; then
-            rm -rf "$tmp_dir"
-            warn "Snell 下载失败；未完成文件已保留，重新运行可续传"
-            return 1
-        fi
-        # 直接从压缩包解出 snell-server，少做一次整包校验/写入
-        if ! snell_extract_binary "$cache" "$tmp_dir/snell-server"; then
-            rm -rf "$tmp_dir"
-            rm -f "$cache"
-            warn "Snell 压缩包解压失败，已清理损坏的缓存"
-            return 1
-        fi
+    zip="$tmp_dir/snell-server.zip"
+    if ! curl -fL --retry 3 --connect-timeout 10 --max-time 180 -o "$zip" "$url" >/dev/null 2>&1; then
+        rm -rf "$tmp_dir"
+        warn "Snell 下载失败"
+        return 1
+    fi
+    # 直接从压缩包解出 snell-server，少做一次整包校验/写入
+    if ! unzip -p "$zip" snell-server >"$tmp_dir/snell-server" 2>/dev/null; then
+        rm -rf "$tmp_dir"
+        warn "Snell 压缩包解压失败"
+        return 1
     fi
     if [[ ! -s $tmp_dir/snell-server ]]; then
         rm -rf "$tmp_dir"
-        rm -f "$cache"
         warn "Snell 压缩包中缺少可执行文件"
         return 1
     fi
@@ -1999,8 +1837,10 @@ install_snell_binary() {
         return 1
     fi
     rm -rf "$tmp_dir"
-    rm -f "$cache"
-    rmdir "$SB_CACHE_DIR" 2>/dev/null || true
+    if ! snell_binary_runnable; then
+        rm -f "$SB_SNELL_BIN"
+        return 1
+    fi
     return 0
 }
 
@@ -2067,9 +1907,7 @@ write_snell_conf_file() {
         printf 'dns = %s\n' "$dns"
     } >"$conf_file" || return 1
     chmod 600 "$conf_file" 2>/dev/null || true
-    if getent passwd "$SB_SNELL_USER" >/dev/null 2>&1 && getent group "$SB_SNELL_GROUP" >/dev/null 2>&1; then
-        chown "${SB_SNELL_USER}:${SB_SNELL_GROUP}" "$conf_file" 2>/dev/null || true
-    fi
+    chown root:root "$conf_file" 2>/dev/null || true
     return 0
 }
 
@@ -2146,31 +1984,11 @@ validate_dns_input() {
     return 0
 }
 
-# ================================================================ Snell 用户与服务
-ensure_snell_service_user() {
-    if ! getent group "$SB_SNELL_GROUP" >/dev/null 2>&1; then
-        if groupadd --system "$SB_SNELL_GROUP" >/dev/null 2>&1; then
-            [[ -d $SB_DIR ]] && : >"$SB_DIR/.snell_group_created"
-        fi
-    fi
-    if ! getent passwd "$SB_SNELL_USER" >/dev/null 2>&1; then
-        if useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
-            --gid "$SB_SNELL_GROUP" "$SB_SNELL_USER" >/dev/null 2>&1 ||
-            useradd -r -M -s /usr/sbin/nologin -g "$SB_SNELL_GROUP" "$SB_SNELL_USER" >/dev/null 2>&1; then
-            [[ -d $SB_DIR ]] && : >"$SB_DIR/.snell_user_created"
-        fi
-    fi
-    getent group "$SB_SNELL_GROUP" >/dev/null 2>&1 && getent passwd "$SB_SNELL_USER" >/dev/null 2>&1
-}
-
+# ================================================================ Snell 服务
 ensure_snell_config_dir() {
-    ensure_snell_service_user || {
-        warn "创建 Snell 运行用户失败"
-        return 1
-    }
     mkdir -p "$SB_SNELL_DIR" || return 1
-    chown "${SB_SNELL_USER}:${SB_SNELL_GROUP}" "$SB_SNELL_DIR" 2>/dev/null || true
-    chmod 750 "$SB_SNELL_DIR" 2>/dev/null || true
+    chown root:root "$SB_SNELL_DIR" 2>/dev/null || true
+    chmod 700 "$SB_SNELL_DIR" 2>/dev/null || true
     return 0
 }
 
@@ -2195,6 +2013,26 @@ snell_remove_service_user() {
     return 0
 }
 
+snell_binary_runnable() {
+    local out=""
+    out=$("$SB_SNELL_BIN" --v 2>&1) || {
+        warn "Snell 程序无法运行${out:+: $out}"
+        return 1
+    }
+    if [[ ${out,,} != *v6* ]]; then
+        warn "Snell 程序版本异常: ${out:-未知}"
+        return 1
+    fi
+    return 0
+}
+
+snell_show_start_error() {
+    local svc=$1
+    command -v journalctl >/dev/null 2>&1 || return 0
+    echo "  Snell 最近日志:"
+    journalctl -u "${svc}.service" -n 8 --no-pager 2>/dev/null | sed 's/^/    /' || true
+}
+
 write_snell_main_service() {
     ensure_snell_config_dir || return 1
     cat >"/etc/systemd/system/${SB_SNELL_SERVICE}.service" <<EOF || return 1
@@ -2204,22 +2042,12 @@ After=network.target
 
 [Service]
 Type=simple
-User=${SB_SNELL_USER}
-Group=${SB_SNELL_GROUP}
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=yes
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
-ProtectKernelModules=yes
-ReadOnlyPaths=${SB_SNELL_DIR}
-LimitNOFILE=32768
+User=root
+WorkingDirectory=/
 ExecStart=${SB_SNELL_BIN} -c ${SB_SNELL_CONF}
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 Restart=on-failure
 RestartSec=2s
+LimitNOFILE=65536
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sb3-snell
@@ -2241,22 +2069,12 @@ After=network.target
 
 [Service]
 Type=simple
-User=${SB_SNELL_USER}
-Group=${SB_SNELL_GROUP}
-NoNewPrivileges=yes
-PrivateTmp=yes
-ProtectSystem=strict
-ProtectHome=yes
-ProtectKernelTunables=yes
-ProtectControlGroups=yes
-ProtectKernelModules=yes
-ReadOnlyPaths=${SB_SNELL_DIR}
-LimitNOFILE=32768
+User=root
+WorkingDirectory=/
 ExecStart=${SB_SNELL_BIN} -c ${user_conf}
-AmbientCapabilities=CAP_NET_BIND_SERVICE
-CapabilityBoundingSet=CAP_NET_BIND_SERVICE
 Restart=on-failure
 RestartSec=2s
+LimitNOFILE=65536
 StandardOutput=journal
 StandardError=journal
 SyslogIdentifier=sb3-snell-${port}
@@ -2294,6 +2112,28 @@ snell_state() {
     else
         printf '%s● 已停止%s' "$C_RED" "$C_END"
     fi
+}
+
+# 升级旧版失败的服务配置：旧单元以 snell 用户 + 严格沙箱运行，NAT 小机上常启动失败
+repair_snell_if_needed() {
+    [[ ${SNELL_INSTALLED:-0} == 1 && -f $SB_SNELL_CONF ]] || return 0
+    local unit="/etc/systemd/system/${SB_SNELL_SERVICE}.service" need_repair=0
+    if [[ ! -f $unit ]] || grep -Eq '^(User=snell|ProtectSystem=strict|ReadOnlyPaths=)' "$unit" 2>/dev/null; then
+        need_repair=1
+    fi
+    if ! snell_main_running; then
+        need_repair=1
+    fi
+    ((need_repair == 0)) && return 0
+    warn "检测到 Snell 服务配置需要更新或当前已停止，正在自动修复..."
+    if install_snell; then
+        save_meta || true
+        write_outputs || true
+        ok "Snell 已恢复运行"
+    else
+        warn "Snell 修复失败，请查看: journalctl -u ${SB_SNELL_SERVICE} -n 30 --no-pager"
+    fi
+    return 0
 }
 
 # ================================================================ 统一节点输出
@@ -3049,8 +2889,20 @@ install_snell() {
         return 1
     fi
     open_port "$SNELL_PORT" both
-    if ! snell_restart_unit "$SB_SNELL_SERVICE"; then
+    local started=0
+    if snell_restart_unit "$SB_SNELL_SERVICE" && wait_port tcp "$SNELL_PORT"; then
+        started=1
+    elif [[ ${SNELL_IPV6_ENABLE:-false} == true ]]; then
+        warn "Snell 首次启动失败，尝试回退为仅 IPv4 监听..."
+        SNELL_IPV6_ENABLE="false"
+        if write_snell_main_config && snell_restart_unit "$SB_SNELL_SERVICE" && wait_port tcp "$SNELL_PORT"; then
+            warn "Snell 已回退为仅 IPv4 监听并成功启动"
+            started=1
+        fi
+    fi
+    if ((started == 0)); then
         warn "Snell 服务启动失败"
+        snell_show_start_error "$SB_SNELL_SERVICE"
         SNELL_INSTALLED=$prev
         return 1
     fi
@@ -3059,161 +2911,40 @@ install_snell() {
     return 0
 }
 
-# 返回仍在运行的后台安装 worker PID；PID 文件或进程已失效时返回失败
-running_worker_pid() {
-    local pid="" cmd=""
-    [[ -f $SB_LOG/install-worker.pid ]] || return 1
-    pid=$(cat "$SB_LOG/install-worker.pid" 2>/dev/null) || return 1
-    [[ $pid =~ ^[0-9]+$ ]] || return 1
-    kill -0 "$pid" 2>/dev/null || return 1
-    if [[ -r /proc/$pid/cmdline ]]; then
-        cmd=$(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null) || cmd=""
-        [[ $cmd == *"sb3.sh"* && $cmd == *"--install-worker"* ]] || return 1
-    fi
-    printf '%s' "$pid"
-}
-
-# 前台跟随后台安装日志；若控制台断开，跟随进程结束但独立会话中的 worker 不受影响
-tail_follow_worker() {
-    local pid=$1 log=$2 tail_pid="" rc="?" i
-    if [[ -f $SB_LOG/install.exit ]]; then
-        cat "$log" 2>/dev/null || true
-    elif command -v tail >/dev/null 2>&1; then
-        tail -n +1 -f "$log" &
-        tail_pid=$!
-        for ((i = 0; i < 86400; i++)); do
-            [[ -f $SB_LOG/install.exit ]] && break
-            kill -0 "$pid" 2>/dev/null || break
-            sleep 1
-        done
-        sleep 0.2
-        kill "$tail_pid" 2>/dev/null || true
-        wait "$tail_pid" 2>/dev/null || true
-    fi
-    if [[ -f $SB_LOG/install.exit ]]; then
-        rc=$(cat "$SB_LOG/install.exit" 2>/dev/null) || rc="?"
-        if [[ $rc == 0 ]]; then
-            ok "后台安装完成，输入 sb3 进入主菜单"
-        else
-            warn "后台安装失败（退出码 $rc），请查看 $SB_LOG/install-console.log 与 $SB_INSTALL_LOG"
-        fi
-    elif kill -0 "$pid" 2>/dev/null; then
-        info "前台跟随已结束，后台安装仍在运行（PID $pid）"
-        echo "  查看进度: tail -f $log"
-        echo "  查看状态: sb3 --doctor"
-    fi
-    return 0
-}
-
-launch_detached_install() {
-    local script_path="$SB_DIR/sb3.sh" console_log="$SB_LOG/install-console.log" worker_pid old_pid=""
-    [[ -f $script_path ]] || {
-        warn "后台安装需要脚本副本: $script_path"
-        return 1
-    }
-    old_pid=$(running_worker_pid) || old_pid=""
-    if [[ -n $old_pid ]]; then
-        trap - INT HUP TERM
-        warn "已有后台安装进程在运行（PID $old_pid），不会重复启动"
-        echo "  实时进度: tail -f $console_log"
-        [[ -t 1 ]] && tail_follow_worker "$old_pid" "$console_log"
-        return 0
-    fi
-    : >"$console_log" || {
-        warn "无法写入后台安装日志: $console_log"
-        return 1
-    }
-    rm -f "$SB_LOG/install.exit" "$SB_LOG/install-worker.pid"
-    if command -v setsid >/dev/null 2>&1; then
-        SB_WORKER=1 SB_FORCE_PROGRESS=1 setsid nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
-    else
-        SB_WORKER=1 SB_FORCE_PROGRESS=1 nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
-    fi
-    worker_pid=$!
-    printf '%s\n' "$worker_pid" >"$SB_LOG/install-worker.pid"
-    disown "$worker_pid" 2>/dev/null || true
-    # 已交接给独立会话，前台不再响应 HUP 去误报“安装被中断”
-    trap - INT HUP TERM
-    ok "参数已保存，安装已转入独立后台会话（PID $worker_pid），控制台断开不会中断"
-    echo "  实时进度: tail -f $console_log"
-    echo "  阶段日志: tail -f $SB_INSTALL_LOG"
-    echo "  重新连接后查看: sb3 --doctor"
-    echo "  调试时想留在前台: SB_FOREGROUND=1 bash sb3.sh --install"
-    if [[ -t 1 ]]; then
-        tail_follow_worker "$worker_pid" "$console_log"
-    fi
-    return 0
-}
-
 do_install() {
+    local snell_failed=0
     check_root
     detect_pm
     detect_arch
     detect_init
+    ensure_deps
+
     mkdir -p "$SB_DIR/bin" "$SB_LOG" || err "创建配置目录失败"
     chmod 711 "$SB_DIR" 2>/dev/null || true
     chmod 755 "$SB_DIR/bin" 2>/dev/null || true
     chmod 700 "$SB_LOG" 2>/dev/null || true
-    # 注意：worker 自身也会执行 do_install，且此时 pid 文件里就是它自己的 PID，
-    # 不能把它误判成“已有另一个 worker 在运行”而直接成功退出。
-    if [[ ${SB_WORKER:-0} != 1 ]]; then
-        local existing_worker=""
-        existing_worker=$(running_worker_pid) || existing_worker=""
-        if [[ -n $existing_worker ]]; then
-            warn "后台安装仍在运行（PID $existing_worker），不会重复启动或覆盖配置"
-            echo "  实时进度: tail -f $SB_LOG/install-console.log"
-            echo "  查看状态: sb3 --doctor"
-            [[ -t 1 ]] && tail_follow_worker "$existing_worker" "$SB_LOG/install-console.log"
-            return 0
-        fi
-    fi
-    mark "开始安装/修复 sb3（阶段进度记录在 ${SB_INSTALL_LOG}）..."
-    trap 'mark "安装被中断（Ctrl-C/HUP），已保留下载断点；重新运行同一命令可继续"; exit 130' INT HUP
-    trap 'mark "安装进程被终止（TERM），已保留下载断点；重新运行同一命令可继续"; exit 143' TERM
-    ensure_deps
-    detect_memory_profile
-    if [[ -n $SB_GOMEMLIMIT ]]; then
-        mark "检测到约 ${SB_MEM_TOTAL_MB}MB 内存，已为 sing-box 启用 GOMEMLIMIT=$SB_GOMEMLIMIT"
-    fi
     install_self
 
     if [[ -f $SB_META ]]; then
         load_meta
-        # 后台 worker 直接使用前台已保存的参数与 IP，不再重复探测/询问
-        if [[ ${SB_WORKER:-0} != 1 ]]; then
-            IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
-            refresh_ips || true
-            [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
-            if [[ ${SNELL_INSTALLED:-0} != 1 && ${SNELL_INSTALLED:-0} != 3 ]]; then
-                need_tty
-                echo
-                local other="" def
-                vless_enabled && other=$VLESS_PORT
-                def=${SNELL_PORT:-55301}
-                [[ -n $other && $def == "$other" ]] && def=""
-                SNELL_PORT=$(ask_port "Snell 端口" "$def" "$other" both)
-                prompt_snell_params
-            fi
+        IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
+        refresh_ips || true
+        [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
+        if [[ ${SNELL_INSTALLED:-0} != 1 && ${SNELL_INSTALLED:-0} != 3 ]]; then
+            need_tty
+            echo
+            local other="" def
+            vless_enabled && other=$VLESS_PORT
+            def=${SNELL_PORT:-55301}
+            [[ -n $other && $def == "$other" ]] && def=""
+            SNELL_PORT=$(ask_port "Snell 端口" "$def" "$other" both)
+            prompt_snell_params
         fi
     else
         IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
         refresh_ips || err "无法获取公网 IP，请检查网络"
         prompt_install_params
         SNELL_INSTALLED=0
-    fi
-
-    # 交互式前台：参数收集完成后保存状态，交给独立会话的后台 worker 执行耗时安装。
-    # 这样 SSH / NAT 网页控制台断开不会把下载和安装一起终止。
-    local want_detach=0
-    if [[ ${SB_WORKER:-0} != 1 && ${SB_FOREGROUND:-0} != 1 ]]; then
-        if [[ ${SB_FORCE_DETACH:-0} == 1 ]] || { [[ -t 0 ]] && [[ -t 1 ]]; }; then
-            want_detach=1
-        fi
-    fi
-    if ((want_detach)); then
-        save_meta || err "保存配置失败"
-        launch_detached_install || err "启动后台安装失败"
-        return 0
     fi
 
     [[ -x $SB_CORE ]] || install_core
@@ -3231,9 +2962,7 @@ do_install() {
     fi
 
     save_meta || err "保存配置失败"
-    local install_failed=0
     if vless_enabled; then
-        mark "正在创建 Vless 服务..."
         if install_vless; then
             ok "Vless 安装完成"
         else
@@ -3241,28 +2970,26 @@ do_install() {
         fi
     fi
     if [[ ${SNELL_INSTALLED:-0} != 3 ]]; then
-        mark "正在创建 Snell 服务..."
         if install_snell; then
             ok "Snell 安装完成"
         else
             warn "Snell 安装失败，可稍后执行 sb3 --install 重试"
             if snell_supported; then
-                install_failed=1
+                snell_failed=1
             fi
         fi
     fi
     save_meta || true
-    mark "正在生成客户端配置..."
     write_outputs || warn "客户端配置生成失败"
     remove_old_shortcuts
-    mark "安装流程结束"
-    trap - INT HUP TERM
-    if ((install_failed)); then
-        warn "sb3 安装未完全完成：Snell 安装失败，请查看 ${SB_LOG}/install-console.log"
-        return 1
+    if ((snell_failed)); then
+        warn "sb3 安装未完全完成：Snell 启动失败"
+    else
+        ok "sb3 安装完成"
     fi
-    ok "sb3 安装完成，输入 sb3 进入主菜单"
-    return 0
+    # 安装完成后立即展示分享链接与文件位置，首次运行无需再次输入 sb3
+    show_result
+    return "$snell_failed"
 }
 
 # ================================================================ 修改配置
@@ -4446,9 +4173,13 @@ menu_header() {
 }
 
 menu() {
-    local c
+    local c skip_clear=${SB_MENU_SKIP_CLEAR:-0}
     while :; do
-        clear_screen
+        # 首次安装完成后保留上面的分享链接与文件位置，不立即清屏
+        if ((skip_clear == 0)); then
+            clear_screen
+        fi
+        skip_clear=0
         menu_header
         printf '  %s[1]%s 更新脚本        %s[4]%s 增删配置\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
@@ -4480,98 +4211,6 @@ menu() {
     done
 }
 
-# ================================================================ 自检
-doctor() {
-    local pretty="" init_label="" avail_kb="" g4="" g6="" local_v6=0 c
-    local probe_dir="${SB_DIR:-/etc/sb3}"
-    local asset_arch="" libc="" asset_url="" asset_probe=""
-    local worker_pid="" worker_rc=""
-    [[ -d $probe_dir ]] || probe_dir="/"
-    echo "========== sb3 $SB_VER 环境自检 =========="
-    if [[ -r /etc/os-release ]]; then
-        pretty=$(. /etc/os-release; echo "${PRETTY_NAME:-${ID:-未知}}")
-    fi
-    echo "系统: ${pretty:-未知}   内核: $(uname -r)   架构: $(uname -m)"
-    if [[ -d /run/systemd/system ]] && command -v systemctl >/dev/null 2>&1; then
-        init_label="systemd"
-    elif command -v rc-service >/dev/null 2>&1; then
-        init_label="OpenRC"
-    elif command -v systemctl >/dev/null 2>&1; then
-        init_label="systemctl 存在但 systemd 未运行（可能是容器/NAT）"
-    else
-        init_label="未找到 systemd/OpenRC"
-    fi
-    echo "初始化系统: $init_label"
-    detect_memory_profile
-    if [[ -r /proc/meminfo ]]; then
-        avail_kb=$(awk '/^MemAvailable:/{print $2; exit}' /proc/meminfo 2>/dev/null)
-    fi
-    echo "内存: 总计 ${SB_MEM_TOTAL_MB:-未知}MB，可用约 $((${avail_kb:-0} / 1024))MB   低内存保护: ${SB_GOMEMLIMIT:-未启用}"
-    if command -v df >/dev/null 2>&1; then
-        echo "磁盘: $(df -Pm "$probe_dir" 2>/dev/null | awk 'NR==2{print "已用 "$3"MB，剩余 "$4"MB，使用率 "$5}')"
-    fi
-    for c in curl tar unzip python3 bsdtar busybox ip ss timeout; do
-        if command -v "$c" >/dev/null 2>&1; then printf '  %-8s OK\n' "$c"; else printf '  %-8s 缺失\n' "$c"; fi
-    done
-    if command -v curl >/dev/null 2>&1; then
-        if curl -4 -fsSI -o /dev/null --connect-timeout 5 --max-time 12 https://github.com >/dev/null 2>&1; then
-            echo "GitHub 连通性: 正常"
-        else
-            echo "GitHub 连通性: 失败（sing-box 下载可能卡住，可换网络或使用可用代理后重试）"
-        fi
-        if curl -4 -fsSI -o /dev/null --connect-timeout 5 --max-time 12 "$SNELL_RELEASE_NOTES_URL" >/dev/null 2>&1; then
-            echo "Snell 版本源: 正常"
-        else
-            echo "Snell 版本源: 失败（将使用内置回退版本，可能较慢）"
-        fi
-        case $(uname -m) in
-        x86_64 | amd64) asset_arch="amd64" ;;
-        aarch64 | arm64) asset_arch="arm64" ;;
-        armv7l | armv7) asset_arch="armv7" ;;
-        esac
-        [[ -f /etc/alpine-release ]] && libc="-musl"
-        if [[ -n $asset_arch ]]; then
-            asset_url="https://github.com/SagerNet/sing-box/releases/download/${SB_CORE_FALLBACK}/sing-box-${SB_CORE_FALLBACK#v}-linux-${asset_arch}${libc}.tar.gz"
-            asset_probe=$(curl -4 -sSL --http1.1 -r 0-262143 -o /dev/null --connect-timeout 5 --max-time 20 \
-                -w 'HTTP %{http_code}，首段 %{size_download}B，用时 %{time_total}s，速度 %{speed_download}B/s' \
-                "$asset_url" 2>/dev/null) || asset_probe=""
-            echo "sing-box 安装包实测: ${asset_probe:-探测失败（Release 下载域可能不可达，可换网络或使用可用代理）}"
-        fi
-        g4=$(fetch_geo 4 2>/dev/null) || g4=""
-        echo "IPv4 出口探测: ${g4:-失败}"
-        if command -v ip >/dev/null 2>&1 && ip -6 addr show scope global 2>/dev/null | grep -q inet6; then
-            local_v6=1
-        fi
-        if ((local_v6)); then
-            g6=$(fetch_geo 6 2>/dev/null) || g6=""
-            echo "IPv6 出口探测: ${g6:-失败/不可用（将跳过 v6 节点）}"
-        else
-            echo "IPv6 出口探测: 本机无全局 IPv6 地址，已跳过（正常，不影响 IPv4 安装）"
-        fi
-    fi
-    if [[ -f $SB_META ]]; then echo "安装状态: 已存在 $SB_META"; else echo "安装状态: 尚未安装"; fi
-    if [[ -f $SB_LOG/install-worker.pid ]]; then
-        worker_pid=$(cat "$SB_LOG/install-worker.pid" 2>/dev/null) || worker_pid=""
-        if [[ -f $SB_LOG/install.exit ]]; then
-            worker_rc=$(cat "$SB_LOG/install.exit" 2>/dev/null) || worker_rc="?"
-            echo "后台安装进程: 已结束，退出码 $worker_rc"
-        elif [[ $worker_pid =~ ^[0-9]+$ ]] && kill -0 "$worker_pid" 2>/dev/null; then
-            echo "后台安装进程: 运行中（PID $worker_pid）"
-        else
-            echo "后台安装进程: 未在运行（日志可能停在最后阶段，可重新运行 sb3 --install 续传）"
-        fi
-    fi
-    if [[ -s $SB_LOG/install-console.log ]]; then
-        echo "---------- 后台安装输出末尾 ----------"
-        tr '\r' '\n' <"$SB_LOG/install-console.log" 2>/dev/null | tail -n 8
-    fi
-    if [[ -f $SB_INSTALL_LOG ]]; then
-        echo "---------- 最近安装阶段 ----------"
-        tail -n 20 "$SB_INSTALL_LOG"
-    fi
-    echo "=========================================="
-}
-
 # ================================================================ 入口
 main() {
     check_root
@@ -4582,43 +4221,34 @@ main() {
         ;;
     install | --install)
         do_install
-        return
-        ;;
-    install-worker | --install-worker)
-        SB_WORKER=1
-        trap 'printf "%s\n" "$?" >"$SB_LOG/install.exit"' EXIT
-        do_install
-        return
-        ;;
-    doctor | --doctor)
-        doctor
-        return
+        return $?
         ;;
     esac
-    local active_worker=""
-    active_worker=$(running_worker_pid) || active_worker=""
-    if [[ -n $active_worker ]]; then
-        warn "后台安装仍在运行（PID $active_worker），请等待完成后再进入菜单或修改配置"
-        echo "  实时进度: tail -f $SB_LOG/install-console.log"
-        echo "  查看状态: sb3 --doctor"
-        [[ -t 1 ]] && tail_follow_worker "$active_worker" "$SB_LOG/install-console.log"
-        return 0
-    fi
+    local fresh=0
+    local install_rc=0
     if [[ ! -f $SB_META || ! -x $SB_CORE ]]; then
-        do_install
-        return
+        do_install || install_rc=$?
+        fresh=1
+        if [[ ! -f $SB_META || ! -x $SB_CORE ]]; then
+            return "$install_rc"
+        fi
     fi
     detect_pm
     detect_arch
     detect_init
-    detect_memory_profile
     load_meta
+    if ((fresh == 0)); then
+        repair_snell_if_needed
+    fi
     # 只在启动时读取一次内核版本，菜单每次重绘不再执行 sing-box 进程
     SB_CORE_VER=$(core_ver)
     if [[ -n $IPV4 && -z $V4_COUNTRY ]] || [[ -n $IPV6 && -z $V6_COUNTRY ]]; then
         refresh_ips
         save_meta
         write_outputs >/dev/null 2>&1 || true
+    fi
+    if ((fresh)); then
+        SB_MENU_SKIP_CLEAR=1
     fi
     menu
 }

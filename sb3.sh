@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.2.0"
+SB_VER="v2.2.1"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -313,8 +313,14 @@ fetch_script() {
 # 带硬超时、低速保护、失败保留断点的下载；重跑同一命令即可续传
 download_file() {
     local url=$1 out=$2 label=$3 max_time=${4:-${SB_DOWNLOAD_TIMEOUT:-900}}
-    local rc attempt_fresh=0
+    local rc attempt_fresh=0 tty_progress=0
     local -a resume_args=()
+    local -a net_args=(-4)
+    local -a progress_args=(--no-progress-meter)
+    [[ -t 2 ]] && {
+        tty_progress=1
+        progress_args=(--progress-bar)
+    }
     mkdir -p "$(dirname "$out")" || return 1
     while :; do
         resume_args=()
@@ -324,11 +330,23 @@ download_file() {
         else
             mark "正在下载${label}（超时 ${max_time}s；中断后重跑可续传）..."
         fi
-        curl -fL --retry 3 --retry-delay 2 --retry-max-time "$max_time" \
-            --connect-timeout 10 --max-time "$max_time" --speed-time 30 --speed-limit 512 \
-            "${resume_args[@]}" -o "$out" "$url" >/dev/null 2>&1
+        # 优先 IPv4 + HTTP/1.1，避开部分 NAT/隧道 IPv6 慢速或 HTTP/2 卡顿
+        local -a curl_args=(-fL --http1.1 --retry 3 --retry-delay 2 --retry-max-time "$max_time"
+            --connect-timeout 10 --max-time "$max_time" --speed-time 30 --speed-limit 512
+            "${net_args[@]}" "${progress_args[@]}" "${resume_args[@]}" -o "$out" "$url")
+        if ((tty_progress)); then
+            curl "${curl_args[@]}" >/dev/null
+        else
+            curl "${curl_args[@]}" >/dev/null 2>&1
+        fi
         rc=$?
         ((rc == 0)) && return 0
+        # 6/7 通常是 IPv4 不可达；自动回退到系统默认网络（含纯 IPv6 环境）
+        if ((rc == 6 || rc == 7)) && ((${#net_args[@]} > 0)); then
+            warn "IPv4 下载连接失败，改走系统默认网络重试..."
+            net_args=()
+            continue
+        fi
         # 33/36 表示服务器不支持该 Range 续传，删除残余后本次从头重下一次
         if ((${#resume_args[@]} > 0)) && ((rc == 33 || rc == 36)) && ((attempt_fresh == 0)); then
             warn "${label} 的断点续传不被服务器支持，改为重新下载..."
@@ -3051,6 +3069,8 @@ do_install() {
     chmod 755 "$SB_DIR/bin" 2>/dev/null || true
     chmod 700 "$SB_LOG" 2>/dev/null || true
     mark "开始安装/修复 sb3（阶段进度记录在 ${SB_INSTALL_LOG}）..."
+    trap 'mark "安装被中断（Ctrl-C/HUP），已保留下载断点；重新运行同一命令可继续"; exit 130' INT HUP
+    trap 'mark "安装进程被终止（TERM），已保留下载断点；重新运行同一命令可继续"; exit 143' TERM
     ensure_deps
     detect_memory_profile
     if [[ -n $SB_GOMEMLIMIT ]]; then
@@ -3116,6 +3136,7 @@ do_install() {
     write_outputs || warn "客户端配置生成失败"
     remove_old_shortcuts
     mark "安装流程完成"
+    trap - INT HUP TERM
     ok "sb3 安装完成，输入 sb3 进入主菜单"
 }
 
@@ -4338,6 +4359,7 @@ menu() {
 doctor() {
     local pretty="" init_label="" avail_kb="" g4="" g6="" local_v6=0 c
     local probe_dir="${SB_DIR:-/etc/sb3}"
+    local asset_arch="" libc="" asset_url="" asset_probe=""
     [[ -d $probe_dir ]] || probe_dir="/"
     echo "========== sb3 $SB_VER 环境自检 =========="
     if [[ -r /etc/os-release ]]; then
@@ -4375,6 +4397,19 @@ doctor() {
             echo "Snell 版本源: 正常"
         else
             echo "Snell 版本源: 失败（将使用内置回退版本，可能较慢）"
+        fi
+        case $(uname -m) in
+        x86_64 | amd64) asset_arch="amd64" ;;
+        aarch64 | arm64) asset_arch="arm64" ;;
+        armv7l | armv7) asset_arch="armv7" ;;
+        esac
+        [[ -f /etc/alpine-release ]] && libc="-musl"
+        if [[ -n $asset_arch ]]; then
+            asset_url="https://github.com/SagerNet/sing-box/releases/download/${SB_CORE_FALLBACK}/sing-box-${SB_CORE_FALLBACK#v}-linux-${asset_arch}${libc}.tar.gz"
+            asset_probe=$(curl -4 -sSL --http1.1 -r 0-262143 -o /dev/null --connect-timeout 5 --max-time 20 \
+                -w 'HTTP %{http_code}，首段 %{size_download}B，用时 %{time_total}s，速度 %{speed_download}B/s' \
+                "$asset_url" 2>/dev/null) || asset_probe=""
+            echo "sing-box 安装包实测: ${asset_probe:-探测失败（Release 下载域可能不可达，可换网络或使用可用代理）}"
         fi
         g4=$(fetch_geo 4 2>/dev/null) || g4=""
         echo "IPv4 出口探测: ${g4:-失败}"

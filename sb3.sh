@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.4.2"
+SB_VER="v2.4.3"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -273,6 +273,15 @@ install_core() {
 core_ver() {
     [[ -x $SB_CORE ]] || { echo "未安装"; return; }
     "$SB_CORE" version 2>/dev/null | head -n1 | awk '{print $3}'
+}
+
+core_supports_snell_v6() {
+    local v=${SB_CORE_VER:-} major minor rest
+    [[ -n $v ]] || v=$(core_ver)
+    v=${v#v}
+    IFS=. read -r major minor rest <<<"$v"
+    [[ $major =~ ^[0-9]+$ && $minor =~ ^[0-9]+$ ]] || return 1
+    ((major > 1 || (major == 1 && minor >= 14)))
 }
 
 core_latest_version() {
@@ -2028,14 +2037,17 @@ write_surge() {
 }
 
 write_singbox_client() {
-    local i nm CLIENT_NAMES=() CLIENT_NODES=() tmp="$SB_CLIENT.tmp" tags="" n nodes
+    local i nm CLIENT_NAMES=() CLIENT_NODES=() tmp="$SB_CLIENT.tmp" tags="" n nodes snell_ok=0
     build_node_list
+    core_supports_snell_v6 && snell_ok=1
     for ((i = 0; i < ${#NODE_NAME[@]}; i++)); do
-        nm=${NODE_NAME[i]}
-        CLIENT_NAMES+=("$nm")
         if [[ ${NODE_PROTO[i]} == vless ]]; then
+            nm=${NODE_NAME[i]}
+            CLIENT_NAMES+=("$nm")
             CLIENT_NODES+=("$(json_vless "$nm" "${NODE_ADDR[i]}")")
-        else
+        elif ((snell_ok)); then
+            nm=${NODE_NAME[i]}
+            CLIENT_NAMES+=("$nm")
             CLIENT_NODES+=("$(json_snell "$nm" "${NODE_ADDR[i]}" "${NODE_PORT[i]}" \
                 "${SNELL_OUT_PSKS[${NODE_SNELL_IDX[i]}]}" "${SNELL_OUT_MODES[${NODE_SNELL_IDX[i]}]}")")
         fi

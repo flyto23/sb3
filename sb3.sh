@@ -4238,6 +4238,8 @@ main() {
     detect_init
     load_meta
     if ((fresh == 0)); then
+        # 用新下载的 sb3.sh 覆盖已安装副本，保证 sb3 命令后续也运行新版本
+        install_self
         repair_snell_if_needed
     fi
     # 只在启动时读取一次内核版本，菜单每次重绘不再执行 sing-box 进程

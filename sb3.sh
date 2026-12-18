@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.4.0"
+SB_VER="v2.4.1"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -1261,7 +1261,7 @@ load_meta() {
     : "${VLESS_PORT:=55201}" "${SNELL_PORT:=55301}" "${REALITY_SNI:=www.microsoft.com}"
     : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${VLESS_INSTALLED:=1}"
     : "${SNELL_PSK:=}" "${SNELL_DNS:=}" "${SNELL_MODE:=default}"
-    : "${SNELL_DNS_IP_PREFERENCE:=default}" "${SNELL_IPV6_ENABLE:=false}" "${SNELL_INSTALLED:=0}"
+    : "${SNELL_DNS_IP_PREFERENCE:=default}" "${SNELL_IPV6_ENABLE:=true}" "${SNELL_INSTALLED:=0}"
     : "${IPV4:=}" "${IPV6:=}" "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
     : "${ARGO_NODE_PORT:=}" "${ARGO_NODE_UUID:=}" "${ARGO_NODE_PATH:=}"
     : "${ARGO_IP_VERSION:=4}" "${ARGO_QUICK_HOST:=}" "${ARGO_DOMAIN:=}"
@@ -1314,6 +1314,7 @@ fetch_snell_release_notes() {
 get_latest_snell_v6_version() {
     local ver=""
     ver=$(fetch_snell_release_notes | grep -oE "snell-server-v6\.[0-9]+\.[0-9]+[a-zA-Z0-9]*" | awk '
+        BEGIN { best = ""; bestv = "" }
         {
             v = $0; sub(/^snell-server-v/, "", v)
             ver = v; suffix = ""
@@ -1327,7 +1328,7 @@ get_latest_snell_v6_version() {
                 digits = suffix; gsub(/[^0-9]/, "", digits)
                 if (digits != "") seq = digits + 0
             }
-            key = sprintf("%03d.%03d.%03d.%d.%04d", part[1], part[2], part[3], stage, seq)
+            key = sprintf("%03d.%03d.%03d.%d.%04d", part[1]+0, part[2]+0, part[3]+0, stage, seq)
             if (key > best) { best = key; bestv = v }
         }
         END { print bestv }
@@ -1353,8 +1354,8 @@ install_snell_binary() {
     fi
     if ! command -v unzip >/dev/null 2>&1; then
         pkg_install unzip >/dev/null 2>&1 || { warn "缺少 unzip，无法解压 Snell"; return 1; }
+        command -v unzip >/dev/null 2>&1 || { warn "缺少 unzip，无法解压 Snell"; return 1; }
     fi
-    command -v unzip >/dev/null 2>&1 || { warn "缺少 unzip，无法解压 Snell"; return 1; }
     resolved=$(get_latest_snell_v6_version)
     url=$(snell_download_url_for "$resolved") || return 1
     tmp_dir=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || { warn "创建临时目录失败"; return 1; }

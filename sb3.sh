@@ -86,7 +86,11 @@ warn() { echo -e "${C_YELLOW}$*${C_END}"; }
 
 pause() { echo; read -rp "按回车继续..." _; }
 clear_screen() { [[ -t 1 ]] && clear 2>/dev/null; return 0; }
-confirm() { local a; read -rp "$1 [y/N]: " a; [[ $a == [yY] || $a == yes ]]; }
+confirm() {
+    local a
+    read -rp "${1:-确认} [y/N]: " a
+    [[ $a == [yY] || $a == [yY][eE][sS] ]]
+}
 check_root() { [[ ${EUID:-$(id -u)} -eq 0 ]] || err "请使用 root 运行"; }
 
 # ---------------------------------------------------------------- 交互
@@ -249,8 +253,10 @@ install_self() {
     chmod 755 "$SB_DIR/sb3.sh"
     mkdir -p /usr/local/bin
     [[ -d $SB_BIN && ! -L $SB_BIN ]] && err "$SB_BIN 是目录，请先处理"
-    rm -f "$SB_BIN"
-    ln -sf "$SB_DIR/sb3.sh" "$SB_BIN"
+    if [[ ! -L $SB_BIN || $(readlink "$SB_BIN" 2>/dev/null) != "$SB_DIR/sb3.sh" ]]; then
+        rm -f "$SB_BIN"
+        ln -sf "$SB_DIR/sb3.sh" "$SB_BIN"
+    fi
     [[ -n $tmp ]] && rm -f "$tmp"
     return 0
 }
@@ -340,6 +346,27 @@ refresh_ips() {
     fi
     rm -rf "$tmp"
     [[ -n ${IPV4:-} || -n ${IPV6:-} ]]
+}
+
+# 启动时若已有公网 IP 但缺国家码，自动补刷新一次；失败后冷却，避免每次启动都等超时。
+maybe_refresh_geo() {
+    local wait_file="$SB_DIR/.geo_retry" now last
+    [[ -z ${IPV4:-} || -n ${V4_COUNTRY:-} ]] && [[ -z ${IPV6:-} || -n ${V6_COUNTRY:-} ]] && return 0
+    now=$(date +%s 2>/dev/null) || now=0
+    last=$(cat "$wait_file" 2>/dev/null) || last=0
+    [[ $now =~ ^[0-9]+$ && $last =~ ^[0-9]+$ ]] || last=0
+    if ((now > 0 && now >= last && now - last < ${GEO_RETRY_INTERVAL:-3600})); then
+        return 0
+    fi
+    refresh_ips || true
+    save_meta || true
+    write_outputs >/dev/null 2>&1 || true
+    if [[ -z ${IPV4:-} || -n ${V4_COUNTRY:-} ]] && [[ -z ${IPV6:-} || -n ${V6_COUNTRY:-} ]]; then
+        rm -f "$wait_file" 2>/dev/null || true
+    else
+        printf '%s\n' "$now" >"$wait_file" 2>/dev/null || true
+        chmod 600 "$wait_file" 2>/dev/null || true
+    fi
 }
 
 gen_uuid() {
@@ -485,28 +512,43 @@ join_commas() {
     done
 }
 
+pid_exe_is() {
+    local pid=$1 exe=$2 real
+    real=$(readlink "/proc/$pid/exe" 2>/dev/null) || return 1
+    [[ ${real% (deleted)} == "$exe" ]]
+}
+
 proc_running() {
-    local exe=$1 pid real
-    for pid in $(pgrep -f "$exe" 2>/dev/null); do
-        [[ -d /proc/$pid ]] || continue
-        real=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
-        [[ ${real% (deleted)} == "$exe" ]] && return 0
+    local exe=$1 d pid
+    for d in /proc/[0-9]*; do
+        pid=${d##*/}
+        pid_exe_is "$pid" "$exe" && return 0
     done
     return 1
 }
 
 kill_by_exe() {
-    local exe=$1 sig=${2:-TERM} pid real
-    for pid in $(pgrep -f "$exe" 2>/dev/null); do
-        [[ -d /proc/$pid ]] || continue
-        real=$(readlink "/proc/$pid/exe" 2>/dev/null) || continue
-        [[ ${real% (deleted)} == "$exe" ]] && kill -s "$sig" "$pid" 2>/dev/null
+    local exe=$1 sig=${2:-TERM} d pid
+    for d in /proc/[0-9]*; do
+        pid=${d##*/}
+        [[ $pid == "$$" ]] && continue
+        pid_exe_is "$pid" "$exe" && kill -s "$sig" "$pid" 2>/dev/null
     done
 }
 
-kill_by_pattern() {
-    local pat=$1 sig=${2:-TERM} pid
+pattern_running() {
+    local exe=$1 pat=$2 pid
     for pid in $(pgrep -f "$pat" 2>/dev/null); do
+        pid_exe_is "$pid" "$exe" && return 0
+    done
+    return 1
+}
+
+kill_by_pattern() {
+    local pat=$1 sig=${2:-TERM} exe=${1%% *} pid
+    for pid in $(pgrep -f "$pat" 2>/dev/null); do
+        [[ $pid == "$$" ]] && continue
+        pid_exe_is "$pid" "$exe" || continue
         kill -s "$sig" "$pid" 2>/dev/null
     done
 }
@@ -518,15 +560,32 @@ service_active() {
     return 1
 }
 
-is_running() { service_active "$SB_SERVICE" || pgrep -f "$SB_CORE run -c $SB_CONFIG" >/dev/null 2>&1; }
-argo_fixed_running() { service_active "$SB_ARGO_SERVICE" || pgrep -f "$ARGO_BIN.*--config $ARGO_CFG" >/dev/null 2>&1; }
+service_mainpid() {
+    [[ ${INIT:-} == systemd ]] || return 1
+    local pid
+    pid=$(systemctl show -p MainPID --value "$1.service" 2>/dev/null) || return 1
+    [[ $pid =~ ^[0-9]+$ && $pid -gt 0 ]] || return 1
+    printf '%s' "$pid"
+}
+
+unit_running() {
+    local name=$1 exe=$2 pat=$3 pid
+    service_active "$name" && return 0
+    if pid=$(service_mainpid "$name"); then
+        kill -0 "$pid" 2>/dev/null && return 0
+    fi
+    pattern_running "$exe" "$pat"
+}
+
+is_running() { unit_running "$SB_SERVICE" "$SB_CORE" "$SB_CORE run -c $SB_CONFIG"; }
+argo_fixed_running() { unit_running "$SB_ARGO_SERVICE" "$ARGO_BIN" "$ARGO_BIN.*--config $ARGO_CFG"; }
 argo_quick_running() {
     [[ -f $ARGO_PID ]] || return 1
     local pid; pid=$(cat "$ARGO_PID" 2>/dev/null)
     [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
 argo_running() { argo_fixed_running || argo_quick_running; }
-argo_node_running() { service_active "$SB_ARGO_NODE_SERVICE" || pgrep -f "$SB_CORE run -c $ARGO_NODE_CONFIG" >/dev/null 2>&1; }
+argo_node_running() { unit_running "$SB_ARGO_NODE_SERVICE" "$SB_CORE" "$SB_CORE run -c $ARGO_NODE_CONFIG"; }
 
 wait_running() {
     local i
@@ -598,46 +657,50 @@ unit_remove_flush() {
     return 0
 }
 
+# write_systemd_unit <name> <description> <execstart> <after> <wants> <restart_sec> [extra_service_lines]
+write_systemd_unit() {
+    local name=$1 desc=$2 exec=$3 after=$4 wants=$5 restart=$6 extra=${7:-}
+    {
+        printf '[Unit]\nDescription=%s\nAfter=%s\n' "$desc" "$after"
+        [[ -n $wants ]] && printf 'Wants=%s\n' "$wants"
+        printf '\n[Service]\nType=simple\nUser=root\nExecStart=%s\nRestart=on-failure\nRestartSec=%s\n' "$exec" "$restart"
+        [[ -n $extra ]] && printf '%s\n' "$extra"
+        printf '\n[Install]\nWantedBy=multi-user.target\n'
+    } >"/etc/systemd/system/${name}.service"
+}
+
+# write_openrc_unit <name> <description> <command> <command_args> [output_log] [error_log]
+write_openrc_unit() {
+    local name=$1 desc=$2 command=$3 args=$4 out=${5:-} err=${6:-}
+    {
+        printf '#!/sbin/openrc-run\n'
+        printf 'name="%s"\n' "$name"
+        printf 'description="%s"\n' "$desc"
+        printf 'command="%s"\n' "$command"
+        printf 'command_args="%s"\n' "$args"
+        printf 'command_background=true\n'
+        printf 'pidfile="/run/%s.pid"\n' "$name"
+        [[ -n $out ]] && printf 'output_log="%s"\n' "$out"
+        [[ -n $err ]] && printf 'error_log="%s"\n' "$err"
+        printf 'supervisor=supervise-daemon\n'
+        printf 'depend() { need net; after firewall; }\n'
+    } >"/etc/init.d/${name}"
+    chmod +x "/etc/init.d/${name}"
+}
+
 install_vless_service() {
     case $INIT in
     systemd)
-        cat >"/etc/systemd/system/${SB_SERVICE}.service" <<EOF
-[Unit]
-Description=sb3 (sing-box)
-After=network-online.target nss-lookup.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=$SB_CORE run -c $SB_CONFIG
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=1048576
-NoNewPrivileges=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
+        write_systemd_unit "$SB_SERVICE" "sb3 (sing-box)" \
+            "$SB_CORE run -c $SB_CONFIG" \
+            "network-online.target nss-lookup.target" "network-online.target" 3 \
+            $'LimitNOFILE=1048576\nNoNewPrivileges=true\nPrivateTmp=true' || return 1
         systemctl daemon-reload
         unit_ctl enable "$SB_SERVICE"
         ;;
     openrc)
-        cat >"/etc/init.d/${SB_SERVICE}" <<EOF
-#!/sbin/openrc-run
-name="$SB_SERVICE"
-description="sb3 (sing-box)"
-command="$SB_CORE"
-command_args="run -c $SB_CONFIG"
-command_background=true
-pidfile="/run/${SB_SERVICE}.pid"
-output_log="$SB_LOG/access.log"
-error_log="$SB_LOG/error.log"
-supervisor=supervise-daemon
-depend() { need net; after firewall; }
-EOF
-        chmod +x "/etc/init.d/${SB_SERVICE}"
+        write_openrc_unit "$SB_SERVICE" "sb3 (sing-box)" \
+            "$SB_CORE" "run -c $SB_CONFIG" "$SB_LOG/access.log" "$SB_LOG/error.log"
         unit_ctl enable "$SB_SERVICE"
         ;;
     esac
@@ -712,7 +775,7 @@ modify_vless() {
         printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
         read -rp "请选择: " c
         case $c in
-        1) change_port VLESS_PORT "$SNELL_PORT" tcp ;;
+        1) change_port VLESS_PORT tcp ;;
         2) change_uuid ;;
         3) change_vless_sni ;;
         0 | "") return ;;
@@ -852,43 +915,17 @@ EOF
 install_argo_node_service() {
     case $INIT in
     systemd)
-        cat >"/etc/systemd/system/${SB_ARGO_NODE_SERVICE}.service" <<EOF
-[Unit]
-Description=sb3 argo node (sing-box)
-After=network-online.target nss-lookup.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=$SB_CORE run -c $ARGO_NODE_CONFIG
-Restart=on-failure
-RestartSec=3
-LimitNOFILE=1048576
-NoNewPrivileges=true
-PrivateTmp=true
-
-[Install]
-WantedBy=multi-user.target
-EOF
+        write_systemd_unit "$SB_ARGO_NODE_SERVICE" "sb3 argo node (sing-box)" \
+            "$SB_CORE run -c $ARGO_NODE_CONFIG" \
+            "network-online.target nss-lookup.target" "network-online.target" 3 \
+            $'LimitNOFILE=1048576\nNoNewPrivileges=true\nPrivateTmp=true' || return 1
         systemctl daemon-reload
         unit_ctl enable "$SB_ARGO_NODE_SERVICE"
         ;;
     openrc)
-        cat >"/etc/init.d/${SB_ARGO_NODE_SERVICE}" <<EOF
-#!/sbin/openrc-run
-name="$SB_ARGO_NODE_SERVICE"
-description="sb3 argo node (sing-box)"
-command="$SB_CORE"
-command_args="run -c $ARGO_NODE_CONFIG"
-command_background=true
-pidfile="/run/${SB_ARGO_NODE_SERVICE}.pid"
-output_log="$SB_LOG/argo-node.out.log"
-error_log="$SB_LOG/argo-node.err.log"
-supervisor=supervise-daemon
-depend() { need net; after firewall; }
-EOF
-        chmod +x "/etc/init.d/${SB_ARGO_NODE_SERVICE}"
+        write_openrc_unit "$SB_ARGO_NODE_SERVICE" "sb3 argo node (sing-box)" \
+            "$SB_CORE" "run -c $ARGO_NODE_CONFIG" \
+            "$SB_LOG/argo-node.out.log" "$SB_LOG/argo-node.err.log"
         unit_ctl enable "$SB_ARGO_NODE_SERVICE"
         ;;
     esac
@@ -908,38 +945,15 @@ argo_node_restart() {
 argo_service() {
     case $INIT in
     systemd)
-        cat >"/etc/systemd/system/${SB_ARGO_SERVICE}.service" <<EOF
-[Unit]
-Description=sb3 argo tunnel
-After=network-online.target
-Wants=network-online.target
-
-[Service]
-Type=simple
-User=root
-ExecStart=$ARGO_BIN --edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run
-Restart=on-failure
-RestartSec=5
-
-[Install]
-WantedBy=multi-user.target
-EOF
+        write_systemd_unit "$SB_ARGO_SERVICE" "sb3 argo tunnel" \
+            "$ARGO_BIN --edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run" \
+            "network-online.target" "network-online.target" 5 || return 1
         systemctl daemon-reload
         unit_ctl enable "$SB_ARGO_SERVICE"
         ;;
     openrc)
-        cat >"/etc/init.d/${SB_ARGO_SERVICE}" <<EOF
-#!/sbin/openrc-run
-name="$SB_ARGO_SERVICE"
-description="sb3 argo tunnel"
-command="$ARGO_BIN"
-command_args="--edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run"
-command_background=true
-pidfile="/run/${SB_ARGO_SERVICE}.pid"
-supervisor=supervise-daemon
-depend() { need net; after firewall; }
-EOF
-        chmod +x "/etc/init.d/${SB_ARGO_SERVICE}"
+        write_openrc_unit "$SB_ARGO_SERVICE" "sb3 argo tunnel" \
+            "$ARGO_BIN" "--edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run"
         unit_ctl enable "$SB_ARGO_SERVICE"
         ;;
     esac
@@ -1293,10 +1307,16 @@ gen_psk() {
     printf '%s' "$p"
 }
 
+psk_safe_for_conf() {
+    local psk=$1
+    [[ $psk != *\"* && $psk != *\\* && $psk != *,* &&
+        $psk != *$'\n'* && $psk != *$'\r'* && $psk != *$'\t'* ]]
+}
+
 check_psk_for_v6() {
     local psk="$1" len
-    if [[ $psk == *\"* || $psk == *\\* ]]; then
-        tty_red "  PSK 不能包含双引号或反斜杠"; return 1
+    if ! psk_safe_for_conf "$psk"; then
+        tty_red "  PSK 不能包含双引号、反斜杠、逗号或制表符/换行符"; return 1
     fi
     len=$(printf '%s' "$psk" | LC_ALL=C wc -c | tr -d ' ')
     ((len >= SNELL_PSK_MIN && len <= SNELL_PSK_MAX)) && return 0
@@ -1504,52 +1524,19 @@ snell_show_start_error() {
 
 write_snell_main_service() {
     ensure_snell_config_dir || return 1
-    cat >"/etc/systemd/system/${SB_SNELL_SERVICE}.service" <<EOF || return 1
-[Unit]
-Description=sb3 Snell Proxy Service (v6)
-After=network.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/
-ExecStart=${SB_SNELL_BIN} -c ${SB_SNELL_CONF}
-Restart=on-failure
-RestartSec=2s
-LimitNOFILE=65536
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=sb3-snell
-
-[Install]
-WantedBy=multi-user.target
-EOF
+    write_systemd_unit "$SB_SNELL_SERVICE" "sb3 Snell Proxy Service (v6)" \
+        "${SB_SNELL_BIN} -c ${SB_SNELL_CONF}" "network.target" "" "2s" \
+        $'WorkingDirectory=/\nLimitNOFILE=65536\nStandardOutput=journal\nStandardError=journal\nSyslogIdentifier=sb3-snell' || return 1
     systemctl daemon-reload >/dev/null 2>&1 || return 1
     systemctl enable "${SB_SNELL_SERVICE}.service" >/dev/null 2>&1 || true
 }
 
 write_snell_user_service() {
     local port="$1" user_conf="$2" svc="${SB_SNELL_SERVICE}-${1}"
-    cat >"/etc/systemd/system/${svc}.service" <<EOF || return 1
-[Unit]
-Description=sb3 Snell Proxy Service (Port ${port}, v6)
-After=network.target
-
-[Service]
-Type=simple
-User=root
-WorkingDirectory=/
-ExecStart=${SB_SNELL_BIN} -c ${user_conf}
-Restart=on-failure
-RestartSec=2s
-LimitNOFILE=65536
-StandardOutput=journal
-StandardError=journal
-SyslogIdentifier=sb3-snell-${port}
-
-[Install]
-WantedBy=multi-user.target
-EOF
+    local extra
+    extra=$'WorkingDirectory=/\nLimitNOFILE=65536\nStandardOutput=journal\nStandardError=journal\nSyslogIdentifier=sb3-snell-'"${port}"
+    write_systemd_unit "$svc" "sb3 Snell Proxy Service (Port ${port}, v6)" \
+        "${SB_SNELL_BIN} -c ${user_conf}" "network.target" "" "2s" "$extra"
 }
 
 snell_restart_unit() {
@@ -1562,7 +1549,23 @@ snell_restart_unit() {
     return 1
 }
 
-snell_main_running() { service_active "$SB_SNELL_SERVICE" || pgrep -f "$SB_SNELL_BIN -c $SB_SNELL_CONF" >/dev/null 2>&1; }
+# snell_apply_conf_key <conf> <svc> <key> <new_value> <label> [refresh_outputs]
+# 修改单个 Snell 配置项并重启；重启失败则恢复原值并再次重启。
+snell_apply_conf_key() {
+    local conf=$1 svc=$2 key=$3 new=$4 label=$5 refresh=${6:-0} old
+    old=$(conf_value "$conf" "$key")
+    conf_set "$conf" "$key" "$new" || { warn "写入配置失败"; return 1; }
+    if snell_restart_unit "$svc"; then
+        [[ $refresh == 1 ]] && write_outputs
+        return 0
+    fi
+    conf_set "$conf" "$key" "$old" || true
+    snell_restart_unit "$svc" || true
+    warn "重启失败，已回滚 ${label}"
+    return 1
+}
+
+snell_main_running() { unit_running "$SB_SNELL_SERVICE" "$SB_SNELL_BIN" "$SB_SNELL_BIN -c $SB_SNELL_CONF"; }
 
 snell_state() {
     if ! snell_enabled; then printf '%s○ 未安装%s' "$C_GREY" "$C_END"
@@ -1651,33 +1654,84 @@ load_snell_cache() {
     SNELL_OUT_READY=1
 }
 
-write_links() {
-    local tmp="$SB_LINKS.tmp" i
-    has_nodes || { rm -f "$SB_LINKS"; return 0; }
+NODE_PROTO=()
+NODE_VER=()
+NODE_ADDR=()
+NODE_PORT=()
+NODE_NAME=()
+NODE_SNELL_IDX=()
+
+# 按当前配置生成统一的节点条目（V4 在前、V6 在后，顺序与原输出保持一致）。
+build_node_list() {
+    NODE_PROTO=() NODE_VER=() NODE_ADDR=() NODE_PORT=() NODE_NAME=() NODE_SNELL_IDX=()
     load_snell_cache
+    local i
+    if [[ -n ${IPV4:-} ]]; then
+        if vless_enabled; then
+            NODE_PROTO+=(vless); NODE_VER+=(v4); NODE_ADDR+=("$IPV4")
+            NODE_PORT+=("$VLESS_PORT"); NODE_NAME+=("$(node_name Vless v4)"); NODE_SNELL_IDX+=("")
+        fi
+        if snell_enabled; then
+            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                NODE_PROTO+=(snell); NODE_VER+=(v4); NODE_ADDR+=("$IPV4")
+                NODE_PORT+=("${SNELL_OUT_PORTS[i]}")
+                NODE_NAME+=("$(snell_node_name v4 "${SNELL_OUT_PORTS[i]}")")
+                NODE_SNELL_IDX+=("$i")
+            done
+        fi
+    fi
+    if [[ -n ${IPV6:-} ]]; then
+        if vless_enabled; then
+            NODE_PROTO+=(vless); NODE_VER+=(v6); NODE_ADDR+=("$IPV6")
+            NODE_PORT+=("$VLESS_PORT"); NODE_NAME+=("$(node_name Vless v6)"); NODE_SNELL_IDX+=("")
+        fi
+        if snell_enabled; then
+            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                ((SNELL_OUT_V6[i])) || continue
+                NODE_PROTO+=(snell); NODE_VER+=(v6); NODE_ADDR+=("$IPV6")
+                NODE_PORT+=("${SNELL_OUT_PORTS[i]}")
+                NODE_NAME+=("$(snell_node_name v6 "${SNELL_OUT_PORTS[i]}")")
+                NODE_SNELL_IDX+=("$i")
+            done
+        fi
+    fi
+}
+
+json_check_file() {
+    local f=$1
+    if command -v python3 >/dev/null 2>&1; then
+        python3 -m json.tool "$f" >/dev/null 2>&1
+    elif command -v jq >/dev/null 2>&1; then
+        jq empty "$f" >/dev/null 2>&1
+    else
+        return 0
+    fi
+}
+
+write_links() {
+    local tmp="$SB_LINKS.tmp" i last_ver="" ver
+    has_nodes || { rm -f "$SB_LINKS"; return 0; }
+    build_node_list
     {
-        if [[ -n ${IPV4:-} ]]; then
-            printf '#V4\n'
-            vless_enabled && vless_link "$IPV4" "$(node_name Vless v4)"
-            if snell_enabled; then
-                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                    snell_link "$IPV4" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}" \
-                        "$(snell_node_name v4 "${SNELL_OUT_PORTS[i]}")"
-                done
+        for ((i = 0; i < ${#NODE_NAME[@]}; i++)); do
+            ver=${NODE_VER[i]}
+            if [[ $ver != "$last_ver" ]]; then
+                [[ -n $last_ver ]] && printf '\n'
+                printf '#%s\n' "${ver^^}"
+                last_ver=$ver
             fi
-        fi
-        if [[ -n ${IPV6:-} ]]; then
-            [[ -n ${IPV4:-} ]] && printf '\n'
-            printf '#V6\n'
-            vless_enabled && vless_link "[$IPV6]" "$(node_name Vless v6)"
-            if snell_enabled; then
-                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                    ((SNELL_OUT_V6[i])) || continue
-                    snell_link "$IPV6" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}" \
-                        "$(snell_node_name v6 "${SNELL_OUT_PORTS[i]}")"
-                done
+            if [[ ${NODE_PROTO[i]} == vless ]]; then
+                if [[ $ver == v6 ]]; then
+                    vless_link "[${NODE_ADDR[i]}]" "${NODE_NAME[i]}"
+                else
+                    vless_link "${NODE_ADDR[i]}" "${NODE_NAME[i]}"
+                fi
+            else
+                snell_link "${NODE_ADDR[i]}" "${NODE_PORT[i]}" \
+                    "${SNELL_OUT_PSKS[${NODE_SNELL_IDX[i]}]}" \
+                    "${SNELL_OUT_MODES[${NODE_SNELL_IDX[i]}]}" "${NODE_NAME[i]}"
             fi
-        fi
+        done
     } >"$tmp" || return 1
     mv -f "$tmp" "$SB_LINKS"; chmod 600 "$SB_LINKS"
 }
@@ -1685,7 +1739,7 @@ write_links() {
 write_clash() {
     local tmp="$SB_CLASH.tmp" i nm names=() n
     has_nodes || { rm -f "$SB_CLASH"; return 0; }
-    load_snell_cache
+    build_node_list
     {
         cat <<'EOF'
 # generated by sb3
@@ -1705,31 +1759,16 @@ dns:
     - "+.local"
 proxies:
 EOF
-        if [[ -n ${IPV4:-} ]]; then
-            if vless_enabled; then
-                nm=$(node_name Vless v4); yaml_vless "$nm" "$IPV4"; names+=("$nm")
+        for ((i = 0; i < ${#NODE_NAME[@]}; i++)); do
+            nm=${NODE_NAME[i]}
+            if [[ ${NODE_PROTO[i]} == vless ]]; then
+                yaml_vless "$nm" "${NODE_ADDR[i]}"
+            else
+                yaml_snell "$nm" "${NODE_ADDR[i]}" "${NODE_PORT[i]}" \
+                    "${SNELL_OUT_PSKS[${NODE_SNELL_IDX[i]}]}" "${SNELL_OUT_MODES[${NODE_SNELL_IDX[i]}]}"
             fi
-            if snell_enabled; then
-                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                    nm=$(snell_node_name v4 "${SNELL_OUT_PORTS[i]}")
-                    yaml_snell "$nm" "$IPV4" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}"
-                    names+=("$nm")
-                done
-            fi
-        fi
-        if [[ -n ${IPV6:-} ]]; then
-            if vless_enabled; then
-                nm=$(node_name Vless v6); yaml_vless "$nm" "$IPV6"; names+=("$nm")
-            fi
-            if snell_enabled; then
-                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                    ((SNELL_OUT_V6[i])) || continue
-                    nm=$(snell_node_name v6 "${SNELL_OUT_PORTS[i]}")
-                    yaml_snell "$nm" "$IPV6" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}"
-                    names+=("$nm")
-                done
-            fi
-        fi
+            names+=("$nm")
+        done
         printf 'proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n'
         for n in "${names[@]}"; do printf '      - "%s"\n' "$n"; done
         printf '      - DIRECT\n\n'
@@ -1745,60 +1784,40 @@ EOF
 }
 
 write_surge() {
-    local tmp="$SB_SURGE.tmp" i nm
+    local tmp="$SB_SURGE.tmp" i nm addr psk mode
     if ! snell_enabled || [[ -z ${IPV4:-} && -z ${IPV6:-} ]]; then
         rm -f "$SB_SURGE"; return 0
     fi
-    load_snell_cache
+    build_node_list
     {
         printf '# generated by sb3 (Snell)\n'
-        if [[ -n ${IPV4:-} ]]; then
-            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                nm=$(snell_node_name v4 "${SNELL_OUT_PORTS[i]}")
-                printf '%s = snell, %s, %s, psk = %s, version = 6, mode = %s, reuse = true, tfo = true\n' \
-                    "$nm" "$IPV4" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}"
-            done
-        fi
-        if [[ -n ${IPV6:-} ]]; then
-            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                ((SNELL_OUT_V6[i])) || continue
-                nm=$(snell_node_name v6 "${SNELL_OUT_PORTS[i]}")
-                printf '%s = snell, [%s], %s, psk = %s, version = 6, mode = %s, reuse = true, tfo = true\n' \
-                    "$nm" "$IPV6" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}"
-            done
-        fi
+        for ((i = 0; i < ${#NODE_NAME[@]}; i++)); do
+            [[ ${NODE_PROTO[i]} == snell ]] || continue
+            nm=${NODE_NAME[i]}
+            addr=${NODE_ADDR[i]}
+            [[ ${NODE_VER[i]} == v6 ]] && addr="[${addr}]"
+            psk=$(esc "${SNELL_OUT_PSKS[${NODE_SNELL_IDX[i]}]}")
+            mode=$(esc "${SNELL_OUT_MODES[${NODE_SNELL_IDX[i]}]}")
+            printf '%s = snell, %s, %s, psk = %s, version = 6, mode = %s, reuse = true, tfo = true\n' \
+                "$nm" "$addr" "${NODE_PORT[i]}" "$psk" "$mode"
+        done
     } >"$tmp" || return 1
     mv -f "$tmp" "$SB_SURGE"; chmod 600 "$SB_SURGE"
 }
 
 write_singbox_client() {
     local i nm CLIENT_NAMES=() CLIENT_NODES=() tmp="$SB_CLIENT.tmp" tags="" n nodes
-    load_snell_cache
-    if [[ -n ${IPV4:-} ]]; then
-        if vless_enabled; then
-            nm=$(node_name Vless v4); CLIENT_NAMES+=("$nm"); CLIENT_NODES+=("$(json_vless "$nm" "$IPV4")")
+    build_node_list
+    for ((i = 0; i < ${#NODE_NAME[@]}; i++)); do
+        nm=${NODE_NAME[i]}
+        CLIENT_NAMES+=("$nm")
+        if [[ ${NODE_PROTO[i]} == vless ]]; then
+            CLIENT_NODES+=("$(json_vless "$nm" "${NODE_ADDR[i]}")")
+        else
+            CLIENT_NODES+=("$(json_snell "$nm" "${NODE_ADDR[i]}" "${NODE_PORT[i]}" \
+                "${SNELL_OUT_PSKS[${NODE_SNELL_IDX[i]}]}" "${SNELL_OUT_MODES[${NODE_SNELL_IDX[i]}]}")")
         fi
-        if snell_enabled; then
-            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                nm=$(snell_node_name v4 "${SNELL_OUT_PORTS[i]}")
-                CLIENT_NAMES+=("$nm")
-                CLIENT_NODES+=("$(json_snell "$nm" "$IPV4" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}")")
-            done
-        fi
-    fi
-    if [[ -n ${IPV6:-} ]]; then
-        if vless_enabled; then
-            nm=$(node_name Vless v6); CLIENT_NAMES+=("$nm"); CLIENT_NODES+=("$(json_vless "$nm" "$IPV6")")
-        fi
-        if snell_enabled; then
-            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
-                ((SNELL_OUT_V6[i])) || continue
-                nm=$(snell_node_name v6 "${SNELL_OUT_PORTS[i]}")
-                CLIENT_NAMES+=("$nm")
-                CLIENT_NODES+=("$(json_snell "$nm" "$IPV6" "${SNELL_OUT_PORTS[i]}" "${SNELL_OUT_PSKS[i]}" "${SNELL_OUT_MODES[i]}")")
-            done
-        fi
-    fi
+    done
     [[ ${#CLIENT_NAMES[@]} -eq 0 ]] && { rm -f "$SB_CLIENT"; return 0; }
     for n in "${CLIENT_NAMES[@]}"; do
         [[ -n $tags ]] && tags+=","
@@ -1840,12 +1859,16 @@ $nodes,
   }
 }
 EOF
+    if ! json_check_file "$tmp"; then
+        rm -f "$tmp"
+        warn "sing-box 客户端配置生成失败：JSON 校验未通过"
+        return 1
+    fi
     mv -f "$tmp" "$SB_CLIENT"; chmod 600 "$SB_CLIENT"
 }
 
 write_outputs() {
     SNELL_OUT_READY=0
-    load_snell_cache
     write_links || return 1
     write_clash || return 1
     write_surge || return 1
@@ -2004,16 +2027,43 @@ port_in_use() {
     esac
 }
 
+# port_conflict <port> <proto> [skip]
+# 端口已被其他用途登记或被监听时返回 0。
+# skip: vless | snell | argo | conf:<path>，用于忽略被编辑角色自身的现有占用。
+port_conflict() {
+    local p=$1 proto=${2:-both} skip=${3:-} cf cport
+    valid_port "$p" || return 0
+    p=$((10#$p))
+    if [[ $skip != vless ]] && vless_enabled && [[ $p == "$VLESS_PORT" ]]; then return 0; fi
+    if [[ $skip != snell && $p == "${SNELL_PORT:-}" ]] &&
+        { snell_enabled || [[ -f ${SB_SNELL_CONF:-} ]]; }; then return 0; fi
+    if [[ $skip != argo && -n ${ARGO_NODE_PORT:-} && $p == "$ARGO_NODE_PORT" ]]; then return 0; fi
+    for cf in "$SB_SNELL_DIR"/snell-*.conf; do
+        [[ -f $cf ]] || continue
+        [[ $skip == snell && $cf == "$SB_SNELL_CONF" ]] && continue
+        [[ $skip == "conf:$cf" ]] && continue
+        cport=$(conf_port "$cf")
+        [[ -n $cport && $cport == "$p" ]] && return 0
+    done
+    port_in_use "$proto" "$p"
+}
+
 # ================================================================ 交互参数
+parse_port_input() {
+    valid_port "$1" || return 1
+    printf '%s' "$((10#$1))"
+}
+
 ask_port() {
-    local label=$1 def=$2 other=${3:-} proto=${4:-tcp} p
+    local label=$1 def=$2 proto=${3:-tcp} skip=${4:-} p
     while :; do
         p=$(ask "$label" "$def")
-        valid_port "$p" || { tty_red "  端口无效（1-65535）"; continue; }
-        p=$((10#$p))
-        if [[ -n $other && $p == "$other" ]]; then tty_red "  端口不能与其他协议相同"
-        elif port_in_use "$proto" "$p"; then tty_red "  端口 $p 已被占用"
-        else printf '%s' "$p"; return 0; fi
+        p=$(parse_port_input "$p") || { tty_red "  端口无效（1-65535）"; continue; }
+        if port_conflict "$p" "$proto" "$skip"; then
+            tty_red "  端口 $p 已被占用或与其他配置冲突"
+            continue
+        fi
+        printf '%s' "$p"; return 0
     done
 }
 
@@ -2097,9 +2147,9 @@ prompt_snell_params() {
 
 prompt_install_params() {
     need_tty; echo
-    VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" "" tcp)
+    VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" tcp vless)
     REALITY_SNI=$(ask_domain "Vless SNI" "${REALITY_SNI:-www.microsoft.com}")
-    SNELL_PORT=$(ask_port "Snell 端口" "${SNELL_PORT:-55301}" "$VLESS_PORT" both)
+    SNELL_PORT=$(ask_port "Snell 端口" "${SNELL_PORT:-55301}" both snell)
     echo
     prompt_snell_params
 }
@@ -2130,7 +2180,9 @@ install_snell() {
     ensure_snell_config_dir || return 1
     [[ -n $SNELL_PSK ]] || SNELL_PSK=$(gen_psk)
     plen=$(printf '%s' "$SNELL_PSK" | LC_ALL=C wc -c | tr -d ' ')
-    [[ $SNELL_PSK == *\"* || $SNELL_PSK == *\\* ]] || ((plen < SNELL_PSK_MIN || plen > SNELL_PSK_MAX)) && SNELL_PSK=$(gen_psk)
+    if ! psk_safe_for_conf "$SNELL_PSK" || ((plen < SNELL_PSK_MIN || plen > SNELL_PSK_MAX)); then
+        SNELL_PSK=$(gen_psk)
+    fi
     [[ -n $SNELL_DNS ]] || SNELL_DNS=$(get_system_dns)
     [[ -n $SNELL_MODE ]] || SNELL_MODE="default"
     [[ -n $SNELL_DNS_IP_PREFERENCE ]] || SNELL_DNS_IP_PREFERENCE="default"
@@ -2170,10 +2222,9 @@ do_install() {
         [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
         if [[ ${SNELL_INSTALLED:-0} != 1 && ${SNELL_INSTALLED:-0} != 3 ]]; then
             need_tty; echo
-            local other="" def=${SNELL_PORT:-55301}
-            vless_enabled && other=$VLESS_PORT
-            [[ -n $other && $def == "$other" ]] && def=""
-            SNELL_PORT=$(ask_port "Snell 端口" "$def" "$other" both)
+            local def=${SNELL_PORT:-55301}
+            vless_enabled && [[ $def == "$VLESS_PORT" ]] && def=""
+            SNELL_PORT=$(ask_port "Snell 端口" "$def" both snell)
             prompt_snell_params
         fi
     else
@@ -2217,32 +2268,22 @@ do_install() {
 
 # ================================================================ 修改配置
 change_port() {
-    local var=$1 other=$2 proto=$3 v old=${!1}
+    local var=$1 proto=${2:-tcp} v old=${!1}
     read -rp "新端口: " v
-    valid_port "$v" || { warn "端口无效"; pause; return; }
-    v=$((10#$v))
+    v=$(parse_port_input "$v") || { warn "端口无效"; pause; return; }
     [[ $v == "$old" ]] && { ok "端口未改变"; pause; return; }
-    [[ -n $other && $v == "$other" ]] && { warn "端口不能与其他协议相同"; pause; return; }
-    port_in_use "$proto" "$v" && { warn "端口 $v 已被占用"; pause; return; }
+    port_conflict "$v" "$proto" vless && { warn "端口 $v 已被占用或与其他配置冲突"; pause; return; }
     printf -v "$var" '%s' "$v"
     if commit_change; then close_port "$old" "$proto"; open_port "$v" "$proto"; fi
     pause
 }
 
 change_snell_port() {
-    local old=$SNELL_PORT v cf cport
+    local old=$SNELL_PORT v
     read -rp "新端口: " v
-    valid_port "$v" || { warn "端口无效"; pause; return; }
-    v=$((10#$v))
+    v=$(parse_port_input "$v") || { warn "端口无效"; pause; return; }
     [[ $v == "$old" ]] && { ok "端口未改变"; pause; return; }
-    vless_enabled && [[ $v == "$VLESS_PORT" ]] && { warn "端口不能与 Vless 相同"; pause; return; }
-    [[ -n ${ARGO_NODE_PORT:-} && $v == "$ARGO_NODE_PORT" ]] && { warn "端口已被 Argo 节点服务使用"; pause; return; }
-    for cf in "$SB_SNELL_DIR"/snell-*.conf; do
-        [[ -f $cf && $cf != "$SB_SNELL_CONF" ]] || continue
-        cport=$(conf_port "$cf")
-        [[ $cport == "$v" ]] && { warn "端口 $v 已被其他 Snell 用户使用"; pause; return; }
-    done
-    port_in_use both "$v" && { warn "端口 $v 已被占用"; pause; return; }
+    port_conflict "$v" both snell && { warn "端口 $v 已被占用或与其他配置冲突"; pause; return; }
     SNELL_PORT=$v
     if commit_change; then close_port "$old" both; open_port "$v" both; fi
     pause
@@ -2379,8 +2420,7 @@ regenerate() {
 add_vless() {
     vless_enabled && { warn "Vless 配置已存在"; pause; return; }
     need_tty
-    local other=""; snell_enabled && other=$SNELL_PORT
-    VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" "$other" tcp)
+    VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" tcp vless)
     REALITY_SNI=$(ask_domain "Vless SNI" "${REALITY_SNI:-www.microsoft.com}")
     [[ -x $SB_CORE ]] || install_core
     VLESS_UUID=$(gen_uuid); gen_reality; VLESS_INSTALLED=1; save_meta
@@ -2399,10 +2439,9 @@ add_snell() {
     need_tty; echo
     refresh_ips || true
     [[ -z $IPV4 && -z $IPV6 ]] && { warn "无法获取公网 IP，请检查网络"; pause; return; }
-    local other="" def=${SNELL_PORT:-55301}
-    vless_enabled && other=$VLESS_PORT
-    [[ -n $other && $def == "$other" ]] && def=""
-    SNELL_PORT=$(ask_port "Snell 端口" "$def" "$other" both)
+    local def=${SNELL_PORT:-55301}
+    vless_enabled && [[ $def == "$VLESS_PORT" ]] && def=""
+    SNELL_PORT=$(ask_port "Snell 端口" "$def" both snell)
     prompt_snell_params
     SNELL_PSK=$(gen_psk); SNELL_INSTALLED=0; save_meta
     if install_snell; then
@@ -2475,27 +2514,16 @@ addremove_menu() {
 }
 
 # ================================================================ Snell 多用户
-snell_port_available() {
-    local p=$1 skip=${2:-} cf cport
-    valid_port "$p" || return 1
-    vless_enabled && [[ $p == "$VLESS_PORT" ]] && return 1
-    [[ -n ${ARGO_NODE_PORT:-} && $p == "$ARGO_NODE_PORT" ]] && return 1
-    for cf in "$SB_SNELL_DIR"/snell-*.conf; do
-        [[ -f $cf && $cf != "$skip" ]] || continue
-        cport=$(conf_port "$cf"); [[ $cport == "$p" ]] && return 1
-    done
-    port_in_use both "$p" && return 1
-    return 0
-}
-
 snell_ask_new_port() {
     local label=$1 skip=${2:-} p
     while :; do
         p=$(ask "$label" "")
-        valid_port "$p" || { tty_red "  端口无效（1-65535）"; continue; }
-        p=$((10#$p))
-        snell_port_available "$p" "$skip" && { printf '%s' "$p"; return 0; }
-        tty_red "  端口 $p 已被占用或与其他配置冲突"
+        p=$(parse_port_input "$p") || { tty_red "  端口无效（1-65535）"; continue; }
+        if port_conflict "$p" both "conf:$skip"; then
+            tty_red "  端口 $p 已被占用或与其他配置冲突"
+            continue
+        fi
+        printf '%s' "$p"; return 0
     done
 }
 
@@ -2569,22 +2597,16 @@ snell_delete_user() {
 }
 
 snell_edit_user_ipv6() {
-    local conf=$1 svc=$2 port old_listen new_listen
+    local conf=$1 svc=$2 port new_listen
     port=$(conf_port "$conf")
     [[ -n $port ]] || { warn "无法从配置中读取端口"; return 1; }
-    old_listen=$(conf_value "$conf" listen)
     if conf_ipv6 "$conf"; then
         new_listen="0.0.0.0:${port}"
     else
         [[ -n ${IPV6:-} ]] || { warn "IPv6 不可用，无法开启 IPv6 监听"; return 1; }
         new_listen="0.0.0.0:${port},[::]:${port}"
     fi
-    conf_set "$conf" listen "$new_listen" || { warn "写入配置失败"; return 1; }
-    if ! snell_restart_unit "$svc"; then
-        conf_set "$conf" listen "$old_listen" || true; snell_restart_unit "$svc" || true
-        warn "重启失败，已回滚监听配置"; return 1
-    fi
-    write_outputs
+    snell_apply_conf_key "$conf" "$svc" listen "$new_listen" "监听配置" 1 || return 1
     conf_ipv6 "$conf" && ok "已启用 IPv6 监听，客户端配置已刷新" || ok "已关闭 IPv6 监听，客户端配置已刷新"
 }
 
@@ -2592,10 +2614,9 @@ snell_change_user_port() {
     local port=$1 user_conf=$2 svc=$3 new_port new_conf new_svc old_listen new_listen backup
     while :; do
         read -rp "新端口号（1-65535）: " new_port
-        valid_port "$new_port" || { warn "端口无效"; continue; }
-        new_port=$((10#$new_port))
+        new_port=$(parse_port_input "$new_port") || { warn "端口无效"; continue; }
         [[ $new_port == "$port" ]] && { ok "端口未改变"; return 0; }
-        snell_port_available "$new_port" "$user_conf" && break
+        port_conflict "$new_port" both "conf:$user_conf" || break
         warn "端口 $new_port 已被占用或与其他配置冲突，请换一个"
     done
     backup=$(mktemp "${TMPDIR:-/tmp}/sb3.XXXXXX") || return 1
@@ -2638,7 +2659,7 @@ snell_change_user_port() {
 
 snell_modify_user() {
     snell_list_users
-    local mod_port user_conf svc mod_choice new_psk old_psk old_dns old_mode new_mode saved_mode saved_dns new_dns
+    local mod_port user_conf svc mod_choice new_psk old_dns old_mode new_mode saved_mode saved_dns new_dns
     read -rp "要修改的用户端口号: " mod_port
     valid_port "$mod_port" || { warn "无效端口号"; pause; return; }
     [[ $mod_port == "$SNELL_PORT" ]] && { warn "主用户请在「修改配置 -> Snell」中操作"; pause; return; }
@@ -2650,26 +2671,23 @@ snell_modify_user() {
     case $mod_choice in
     1) snell_change_user_port "$mod_port" "$user_conf" "$svc" ;;
     2)
-        old_psk=$(conf_value "$user_conf" psk); new_psk=$(gen_psk)
-        conf_set "$user_conf" psk "$new_psk" || { warn "写入配置失败"; pause; return; }
-        if snell_restart_unit "$svc"; then write_outputs; ok "PSK 已重置为: $new_psk"
-        else conf_set "$user_conf" psk "$old_psk" || true; snell_restart_unit "$svc" || true; warn "重启失败，已回滚 PSK"; fi
+        new_psk=$(gen_psk)
+        snell_apply_conf_key "$user_conf" "$svc" psk "$new_psk" "PSK" 1 &&
+            ok "PSK 已重置为: $new_psk"
         ;;
     3)
         saved_dns=$SNELL_DNS; prompt_snell_dns "$(conf_value "$user_conf" dns)"; new_dns=$SNELL_DNS; SNELL_DNS=$saved_dns
         old_dns=$(conf_value "$user_conf" dns)
         [[ $new_dns == "$old_dns" ]] && { ok "DNS 未改变"; pause; return; }
-        conf_set "$user_conf" dns "$new_dns" || { warn "写入配置失败"; pause; return; }
-        if snell_restart_unit "$svc"; then ok "DNS 修改成功"
-        else conf_set "$user_conf" dns "$old_dns" || true; snell_restart_unit "$svc" || true; warn "重启失败，已回滚 DNS"; fi
+        snell_apply_conf_key "$user_conf" "$svc" dns "$new_dns" "DNS" &&
+            ok "DNS 修改成功"
         ;;
     4)
         old_mode=$(get_conf_mode "$user_conf"); saved_mode=$SNELL_MODE; select_snell_mode "$old_mode"
         new_mode=$SNELL_MODE; SNELL_MODE=$saved_mode
         [[ $new_mode == "$old_mode" ]] && { ok "加密模式未改变"; pause; return; }
-        conf_set "$user_conf" mode "$new_mode" || { warn "写入配置失败"; pause; return; }
-        if snell_restart_unit "$svc"; then write_outputs; ok "mode 已改为 ${new_mode}（客户端需一致）"
-        else conf_set "$user_conf" mode "$old_mode" || true; snell_restart_unit "$svc" || true; warn "重启失败，已回滚 mode"; fi
+        snell_apply_conf_key "$user_conf" "$svc" mode "$new_mode" "mode" 1 &&
+            ok "mode 已改为 ${new_mode}（客户端需一致）"
         ;;
     5) snell_edit_user_ipv6 "$user_conf" "$svc" ;;
     0 | "") return 0 ;;
@@ -2731,8 +2749,7 @@ snell_multi_user_menu() {
 remove_self() {
     local self p
     self=$(readlink -f "${BASH_SOURCE[0]:-$0}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]:-$0}")
-    for p in "$self" "$SB_BIN" "$SB_DIR/sb3.sh" /usr/bin/sb3 /usr/local/bin/sb3.sh \
-        /root/sb3.sh /tmp/sb3.sh "$PWD/sb3.sh" "${HOME:-/root}/sb3.sh"; do
+    for p in "$self" "$SB_BIN" "$SB_DIR/sb3.sh" /usr/bin/sb3 /usr/local/bin/sb3.sh; do
         [[ -n $p ]] || continue
         case $p in /bin/bash | /bin/sh | /usr/bin/bash | /usr/bin/sh | /dev/* | /proc/* | /) continue ;; esac
         [[ -L $p || -f $p ]] || continue
@@ -2744,13 +2761,12 @@ remove_self() {
 }
 
 delete_all() {
-    local ans i p left=() port svc snell_ports=()
+    local i p left=() port svc snell_ports=()
     local fw_dir_created=0 fw_v4_created=0 fw_v6_created=0 fw_nft_enabled=0
     local snell_user_created=0 snell_group_created=0 prev_unit_batch=${SB_UNIT_BATCH:-0}
     echo -e "${C_RED}${C_BOLD}警告: 将删除 sb3 脚本、Vless/Snell/Argo 的程序、服务、配置、日志、"
     echo -e "防火墙放行、cloudflared 登录文件、snell 系统用户以及脚本自身，且不可恢复。${C_END}"
-    read -rp "确认删除? [y/N]: " ans
-    [[ $ans == [yY] || $ans == [yY][eE][sS] || $ans == yes ]] || { echo "已取消"; return; }
+    confirm "确认删除?" || { echo "已取消"; return; }
 
     [[ -f $SB_META ]] && load_meta
     mapfile -t snell_ports < <(snell_collect_ports | sort -un)
@@ -2820,7 +2836,7 @@ delete_all() {
     remove_self
     hash -r 2>/dev/null || true
 
-    for p in "$SB_DIR" "$SB_BIN" /usr/bin/sb3 /usr/local/bin/sb3.sh /root/sb3.sh /tmp/sb3.sh \
+    for p in "$SB_DIR" "$SB_BIN" /usr/bin/sb3 /usr/local/bin/sb3.sh \
         "/etc/systemd/system/${SB_SERVICE}.service" "/etc/systemd/system/${SB_SNELL_SERVICE}.service" \
         "/etc/systemd/system/${SB_ARGO_SERVICE}.service" "/etc/systemd/system/${SB_ARGO_NODE_SERVICE}.service" \
         /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared /var/log/sb3; do
@@ -2904,11 +2920,7 @@ main() {
     install_self
     repair_snell_if_needed
     SB_CORE_VER=$(core_ver)
-    if [[ -n $IPV4 && -z $V4_COUNTRY ]] || [[ -n $IPV6 && -z $V6_COUNTRY ]]; then
-        refresh_ips
-        save_meta
-        write_outputs >/dev/null 2>&1 || true
-    fi
+    maybe_refresh_geo
     menu
 }
 

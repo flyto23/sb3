@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.4.0"
+SB_VER="v2.3.0"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -293,7 +293,7 @@ core_ver() {
 }
 
 install_self() {
-    local src="" tmp="" real copied=0
+    local src="" tmp="" real
     if [[ -f $0 && $0 != /dev/fd/* && $0 != /proc/*/fd/* ]]; then
         src=$(readlink -f "$0" 2>/dev/null || echo "$0")
     else
@@ -307,18 +307,12 @@ install_self() {
     real=$(readlink -f "$SB_DIR/sb3.sh" 2>/dev/null || echo "$SB_DIR/sb3.sh")
     if [[ $src != "$real" && $src != "$SB_DIR/sb3.sh" ]]; then
         cp -f "$src" "$SB_DIR/sb3.sh" || err "写入脚本失败"
-        copied=1
     fi
-    if ((copied)) || [[ ! -x $SB_DIR/sb3.sh ]]; then
-        chmod 755 "$SB_DIR/sb3.sh"
-    fi
-    # 已安装且软链接正确时不重复 rm/ln，减少每次进入菜单的磁盘操作
-    if [[ ! -L $SB_BIN ]] || [[ $(readlink -f "$SB_BIN" 2>/dev/null) != "$real" ]]; then
-        mkdir -p /usr/local/bin
-        [[ -d $SB_BIN && ! -L $SB_BIN ]] && err "$SB_BIN 是目录，请先处理"
-        rm -f "$SB_BIN"
-        ln -sf "$SB_DIR/sb3.sh" "$SB_BIN"
-    fi
+    chmod 755 "$SB_DIR/sb3.sh"
+    mkdir -p /usr/local/bin
+    [[ -d $SB_BIN && ! -L $SB_BIN ]] && err "$SB_BIN 是目录，请先处理"
+    rm -f "$SB_BIN"
+    ln -sf "$SB_DIR/sb3.sh" "$SB_BIN"
     [[ -n $tmp ]] && rm -f "$tmp"
     return 0
 }
@@ -3877,6 +3871,131 @@ snell_multi_user_menu() {
     done
 }
 
+# ================================================================ 状态 / 重启
+snell_restart_all() {
+    local cf port svc bad=0
+    if ! snell_enabled; then
+        warn "Snell 未安装"
+        return 1
+    fi
+    if snell_restart_unit "$SB_SNELL_SERVICE"; then
+        :
+    else
+        warn "Snell 主服务重启失败"
+        bad=1
+    fi
+    for cf in "$SB_SNELL_DIR"/snell-*.conf; do
+        [[ -f $cf && $cf != "$SB_SNELL_CONF" ]] || continue
+        port=$(conf_port "$cf")
+        [[ -n $port ]] || continue
+        svc="${SB_SNELL_SERVICE}-${port}"
+        if ! snell_restart_unit "$svc"; then
+            warn "Snell 用户 ${port} 重启失败"
+            bad=1
+        fi
+    done
+    return $bad
+}
+
+restart_all_services() {
+    local bad=0
+    if vless_enabled; then
+        if svc_restart; then
+            ok "Vless 已重启"
+        else
+            warn "Vless 重启失败"
+            bad=1
+        fi
+    fi
+    if snell_enabled; then
+        if snell_restart_all; then
+            ok "Snell 已重启"
+        else
+            warn "Snell 重启存在失败项"
+            bad=1
+        fi
+    fi
+    return $bad
+}
+
+show_service_status() {
+    local st cf port svc snell_running=0 snell_total=0
+    section_header "服务状态"
+    if vless_enabled; then
+        if is_running; then st="${C_GREEN}运行中${C_END}"; else st="${C_RED}已停止${C_END}"; fi
+    else
+        st="${C_GREY}未安装${C_END}"
+    fi
+    printf '  %-10s %-12s %s\n' "Vless" "${VLESS_PORT}/tcp" "$st"
+    if snell_enabled; then
+        snell_total=1
+        if snell_unit_active "$SB_SNELL_SERVICE"; then
+            st="${C_GREEN}运行中${C_END}"
+            snell_running=$((snell_running + 1))
+        else
+            st="${C_RED}已停止${C_END}"
+        fi
+        printf '  %-10s %-12s %s  (mode=%s)\n' "Snell 主" "${SNELL_PORT}/tcp+udp" "$st" "$SNELL_MODE"
+        for cf in "$SB_SNELL_DIR"/snell-*.conf; do
+            [[ -f $cf && $cf != "$SB_SNELL_CONF" ]] || continue
+            port=$(conf_port "$cf")
+            [[ -n $port ]] || continue
+            svc="${SB_SNELL_SERVICE}-${port}"
+            snell_total=$((snell_total + 1))
+            if snell_unit_active "$svc"; then
+                st="${C_GREEN}运行中${C_END}"
+                snell_running=$((snell_running + 1))
+            else
+                st="${C_RED}已停止${C_END}"
+            fi
+            printf '  %-10s %-12s %s\n' "Snell 用户" "${port}/tcp+udp" "$st"
+        done
+        echo "  Snell 运行中: ${snell_running}/${snell_total}"
+        if [[ $SNELL_IPV6_ENABLE == true ]]; then echo "  Snell 监听: IPv4 + IPv6"; else echo "  Snell 监听: 仅 IPv4"; fi
+    else
+        echo "  Snell 状态: ${C_GREY}未安装${C_END}"
+    fi
+    echo "  sing-box: ${SB_CORE_VER:-$(core_ver)}"
+    if [[ -x $ARGO_BIN ]]; then
+        printf '  Argo: %s\n' "$(argo_state)"
+    fi
+    echo
+}
+
+service_menu() {
+    local c
+    while :; do
+        clear_screen
+        show_service_status
+        printf '  %s[1]%s 重启全部服务   %s[2]%s 仅重启 Vless\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
+        printf '  %s[3]%s 仅重启 Snell     %s[0]%s 返回\n\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
+        read -rp "请选择: " c
+        case $c in
+        1)
+            restart_all_services
+            pause
+            ;;
+        2)
+            if vless_enabled; then
+                if svc_restart; then ok "Vless 已重启"; else warn "Vless 重启失败"; fi
+            else
+                warn "Vless 未安装"
+            fi
+            pause
+            ;;
+        3)
+            if snell_enabled; then
+                if snell_restart_all; then ok "Snell 已重启"; else warn "Snell 重启存在失败项"; fi
+            else
+                warn "Snell 未安装"
+            fi
+            pause
+            ;;
+        0 | "") return ;;
+        esac
+    done
+}
+
 # ================================================================ 彻底卸载
 remove_self() {
     local self p
@@ -4054,17 +4173,22 @@ menu_header() {
 }
 
 menu() {
-    local c
+    local c skip_clear=${SB_MENU_SKIP_CLEAR:-0}
     while :; do
-        clear_screen
+        # 首次安装完成后保留上面的分享链接与文件位置，不立即清屏
+        if ((skip_clear == 0)); then
+            clear_screen
+        fi
+        skip_clear=0
         menu_header
-        printf '  %s[1]%s 更新脚本        %s[5]%s 重新生成配置\n' \
+        printf '  %s[1]%s 更新脚本        %s[4]%s 增删配置\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[2]%s 配置信息        %s[6]%s Argo 管理\n' \
+        printf '  %s[2]%s 配置信息        %s[5]%s 重新生成配置\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[3]%s 修改配置        %s[7]%s Snell 多用户\n' \
+        printf '  %s[3]%s 修改配置        %s[6]%s Argo 管理\n' \
             "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[4]%s 增删配置\n' "$C_GREEN" "$C_END"
+        printf '  %s[7]%s Snell 多用户    %s[8]%s 状态/重启\n' \
+            "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
         printf '  %s[88]%s 删除脚本      %s[0]%s 退出脚本\n\n' \
             "$C_RED" "$C_END" "$C_GREEN" "$C_END"
@@ -4077,6 +4201,7 @@ menu() {
         5) regenerate ;;
         6) argo_menu ;;
         7) snell_multi_user_menu ;;
+        8) service_menu ;;
         88) delete_all ;;
         0 | "")
             echo "已退出"
@@ -4099,23 +4224,33 @@ main() {
         return $?
         ;;
     esac
+    local fresh=0
+    local install_rc=0
     if [[ ! -f $SB_META || ! -x $SB_CORE ]]; then
-        do_install
-        return $?
+        do_install || install_rc=$?
+        fresh=1
+        if [[ ! -f $SB_META || ! -x $SB_CORE ]]; then
+            return "$install_rc"
+        fi
     fi
     detect_pm
     detect_arch
     detect_init
     load_meta
-    # 用新下载的 sb3.sh 覆盖已安装副本，保证 sb3 命令后续也运行新版本
-    install_self
-    repair_snell_if_needed
+    if ((fresh == 0)); then
+        # 用新下载的 sb3.sh 覆盖已安装副本，保证 sb3 命令后续也运行新版本
+        install_self
+        repair_snell_if_needed
+    fi
     # 只在启动时读取一次内核版本，菜单每次重绘不再执行 sing-box 进程
     SB_CORE_VER=$(core_ver)
     if [[ -n $IPV4 && -z $V4_COUNTRY ]] || [[ -n $IPV6 && -z $V6_COUNTRY ]]; then
         refresh_ips
         save_meta
         write_outputs >/dev/null 2>&1 || true
+    fi
+    if ((fresh)); then
+        SB_MENU_SKIP_CLEAR=1
     fi
     menu
 }

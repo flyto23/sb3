@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.2.1"
+SB_VER="v2.2.2"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -317,10 +317,10 @@ download_file() {
     local -a resume_args=()
     local -a net_args=(-4)
     local -a progress_args=(--no-progress-meter)
-    [[ -t 2 ]] && {
+    if [[ -t 2 || ${SB_FORCE_PROGRESS:-0} == 1 ]]; then
         tty_progress=1
         progress_args=(--progress-bar)
-    }
+    fi
     mkdir -p "$(dirname "$out")" || return 1
     while :; do
         resume_args=()
@@ -3059,6 +3059,92 @@ install_snell() {
     return 0
 }
 
+# 返回仍在运行的后台安装 worker PID；PID 文件或进程已失效时返回失败
+running_worker_pid() {
+    local pid="" cmd=""
+    [[ -f $SB_LOG/install-worker.pid ]] || return 1
+    pid=$(cat "$SB_LOG/install-worker.pid" 2>/dev/null) || return 1
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    if [[ -r /proc/$pid/cmdline ]]; then
+        cmd=$(tr '\0' ' ' </proc/"$pid"/cmdline 2>/dev/null) || cmd=""
+        [[ $cmd == *"sb3.sh"* && $cmd == *"--install-worker"* ]] || return 1
+    fi
+    printf '%s' "$pid"
+}
+
+# 前台跟随后台安装日志；若控制台断开，跟随进程结束但独立会话中的 worker 不受影响
+tail_follow_worker() {
+    local pid=$1 log=$2 tail_pid="" rc="?" i
+    if [[ -f $SB_LOG/install.exit ]]; then
+        cat "$log" 2>/dev/null || true
+    elif command -v tail >/dev/null 2>&1; then
+        tail -n +1 -f "$log" &
+        tail_pid=$!
+        for ((i = 0; i < 86400; i++)); do
+            [[ -f $SB_LOG/install.exit ]] && break
+            kill -0 "$pid" 2>/dev/null || break
+            sleep 1
+        done
+        sleep 0.2
+        kill "$tail_pid" 2>/dev/null || true
+        wait "$tail_pid" 2>/dev/null || true
+    fi
+    if [[ -f $SB_LOG/install.exit ]]; then
+        rc=$(cat "$SB_LOG/install.exit" 2>/dev/null) || rc="?"
+        if [[ $rc == 0 ]]; then
+            ok "后台安装完成，输入 sb3 进入主菜单"
+        else
+            warn "后台安装失败（退出码 $rc），请查看 $SB_LOG/install-console.log 与 $SB_INSTALL_LOG"
+        fi
+    elif kill -0 "$pid" 2>/dev/null; then
+        info "前台跟随已结束，后台安装仍在运行（PID $pid）"
+        echo "  查看进度: tail -f $log"
+        echo "  查看状态: sb3 --doctor"
+    fi
+    return 0
+}
+
+launch_detached_install() {
+    local script_path="$SB_DIR/sb3.sh" console_log="$SB_LOG/install-console.log" worker_pid old_pid=""
+    [[ -f $script_path ]] || {
+        warn "后台安装需要脚本副本: $script_path"
+        return 1
+    }
+    old_pid=$(running_worker_pid) || old_pid=""
+    if [[ -n $old_pid ]]; then
+        trap - INT HUP TERM
+        warn "已有后台安装进程在运行（PID $old_pid），不会重复启动"
+        echo "  实时进度: tail -f $console_log"
+        [[ -t 1 ]] && tail_follow_worker "$old_pid" "$console_log"
+        return 0
+    fi
+    : >"$console_log" || {
+        warn "无法写入后台安装日志: $console_log"
+        return 1
+    }
+    rm -f "$SB_LOG/install.exit" "$SB_LOG/install-worker.pid"
+    if command -v setsid >/dev/null 2>&1; then
+        SB_WORKER=1 SB_FORCE_PROGRESS=1 setsid nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
+    else
+        SB_WORKER=1 SB_FORCE_PROGRESS=1 nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
+    fi
+    worker_pid=$!
+    printf '%s\n' "$worker_pid" >"$SB_LOG/install-worker.pid"
+    disown "$worker_pid" 2>/dev/null || true
+    # 已交接给独立会话，前台不再响应 HUP 去误报“安装被中断”
+    trap - INT HUP TERM
+    ok "参数已保存，安装已转入独立后台会话（PID $worker_pid），控制台断开不会中断"
+    echo "  实时进度: tail -f $console_log"
+    echo "  阶段日志: tail -f $SB_INSTALL_LOG"
+    echo "  重新连接后查看: sb3 --doctor"
+    echo "  调试时想留在前台: SB_FOREGROUND=1 bash sb3.sh --install"
+    if [[ -t 1 ]]; then
+        tail_follow_worker "$worker_pid" "$console_log"
+    fi
+    return 0
+}
+
 do_install() {
     check_root
     detect_pm
@@ -3068,6 +3154,15 @@ do_install() {
     chmod 711 "$SB_DIR" 2>/dev/null || true
     chmod 755 "$SB_DIR/bin" 2>/dev/null || true
     chmod 700 "$SB_LOG" 2>/dev/null || true
+    local existing_worker=""
+    existing_worker=$(running_worker_pid) || existing_worker=""
+    if [[ -n $existing_worker ]]; then
+        warn "后台安装仍在运行（PID $existing_worker），不会重复启动或覆盖配置"
+        echo "  实时进度: tail -f $SB_LOG/install-console.log"
+        echo "  查看状态: sb3 --doctor"
+        [[ -t 1 ]] && tail_follow_worker "$existing_worker" "$SB_LOG/install-console.log"
+        return 0
+    fi
     mark "开始安装/修复 sb3（阶段进度记录在 ${SB_INSTALL_LOG}）..."
     trap 'mark "安装被中断（Ctrl-C/HUP），已保留下载断点；重新运行同一命令可继续"; exit 130' INT HUP
     trap 'mark "安装进程被终止（TERM），已保留下载断点；重新运行同一命令可继续"; exit 143' TERM
@@ -3080,24 +3175,41 @@ do_install() {
 
     if [[ -f $SB_META ]]; then
         load_meta
-        IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
-        refresh_ips || true
-        [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
-        if [[ ${SNELL_INSTALLED:-0} != 1 && ${SNELL_INSTALLED:-0} != 3 ]]; then
-            need_tty
-            echo
-            local other="" def
-            vless_enabled && other=$VLESS_PORT
-            def=${SNELL_PORT:-55301}
-            [[ -n $other && $def == "$other" ]] && def=""
-            SNELL_PORT=$(ask_port "Snell 端口" "$def" "$other" both)
-            prompt_snell_params
+        # 后台 worker 直接使用前台已保存的参数与 IP，不再重复探测/询问
+        if [[ ${SB_WORKER:-0} != 1 ]]; then
+            IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
+            refresh_ips || true
+            [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
+            if [[ ${SNELL_INSTALLED:-0} != 1 && ${SNELL_INSTALLED:-0} != 3 ]]; then
+                need_tty
+                echo
+                local other="" def
+                vless_enabled && other=$VLESS_PORT
+                def=${SNELL_PORT:-55301}
+                [[ -n $other && $def == "$other" ]] && def=""
+                SNELL_PORT=$(ask_port "Snell 端口" "$def" "$other" both)
+                prompt_snell_params
+            fi
         fi
     else
         IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
         refresh_ips || err "无法获取公网 IP，请检查网络"
         prompt_install_params
         SNELL_INSTALLED=0
+    fi
+
+    # 交互式前台：参数收集完成后保存状态，交给独立会话的后台 worker 执行耗时安装。
+    # 这样 SSH / NAT 网页控制台断开不会把下载和安装一起终止。
+    local want_detach=0
+    if [[ ${SB_WORKER:-0} != 1 && ${SB_FOREGROUND:-0} != 1 ]]; then
+        if [[ ${SB_FORCE_DETACH:-0} == 1 ]] || { [[ -t 0 ]] && [[ -t 1 ]]; }; then
+            want_detach=1
+        fi
+    fi
+    if ((want_detach)); then
+        save_meta || err "保存配置失败"
+        launch_detached_install || err "启动后台安装失败"
+        return 0
     fi
 
     [[ -x $SB_CORE ]] || install_core
@@ -4360,6 +4472,7 @@ doctor() {
     local pretty="" init_label="" avail_kb="" g4="" g6="" local_v6=0 c
     local probe_dir="${SB_DIR:-/etc/sb3}"
     local asset_arch="" libc="" asset_url="" asset_probe=""
+    local worker_pid="" worker_rc=""
     [[ -d $probe_dir ]] || probe_dir="/"
     echo "========== sb3 $SB_VER 环境自检 =========="
     if [[ -r /etc/os-release ]]; then
@@ -4424,6 +4537,21 @@ doctor() {
         fi
     fi
     if [[ -f $SB_META ]]; then echo "安装状态: 已存在 $SB_META"; else echo "安装状态: 尚未安装"; fi
+    if [[ -f $SB_LOG/install-worker.pid ]]; then
+        worker_pid=$(cat "$SB_LOG/install-worker.pid" 2>/dev/null) || worker_pid=""
+        if [[ -f $SB_LOG/install.exit ]]; then
+            worker_rc=$(cat "$SB_LOG/install.exit" 2>/dev/null) || worker_rc="?"
+            echo "后台安装进程: 已结束，退出码 $worker_rc"
+        elif [[ $worker_pid =~ ^[0-9]+$ ]] && kill -0 "$worker_pid" 2>/dev/null; then
+            echo "后台安装进程: 运行中（PID $worker_pid）"
+        else
+            echo "后台安装进程: 未在运行（日志可能停在最后阶段，可重新运行 sb3 --install 续传）"
+        fi
+    fi
+    if [[ -s $SB_LOG/install-console.log ]]; then
+        echo "---------- 后台安装输出末尾 ----------"
+        tr '\r' '\n' <"$SB_LOG/install-console.log" 2>/dev/null | tail -n 8
+    fi
     if [[ -f $SB_INSTALL_LOG ]]; then
         echo "---------- 最近安装阶段 ----------"
         tail -n 20 "$SB_INSTALL_LOG"
@@ -4440,6 +4568,12 @@ main() {
         return
         ;;
     install | --install)
+        do_install
+        return
+        ;;
+    install-worker | --install-worker)
+        SB_WORKER=1
+        trap 'printf "%s\n" "$?" >"$SB_LOG/install.exit"' EXIT
         do_install
         return
         ;;

@@ -55,6 +55,7 @@ sb3 --install   # 保留端口与凭据重装/修复
 
 ## 版本备注
 
+- **v2.3.7**：按 bindv6only 只读选择监听（:: / dual / ipv4），启动失败逐级回退；仅在实际监听 [::] 时导出 Vless-v6；安装后检测 REALITY SNI 可达性并提示安全组。
 - **v2.3.6**：Vless 固定监听 0.0.0.0 并在有 IPv6 时另绑 ::（必要时设置 bindv6only=1）；分享链接 pbk 不再 URL 编码（修复多数客户端无法导入/连接）；short_id 同时允许空与配置值；启动失败自动回退 IPv4；Snell IPv6 默认开启。
 - **v2.3.5**：修复 Vless 在存在 IPv6 时只监听 `::` 导致 IPv4 不通（`bindv6only=1` 环境）；按内核 `bindv6only` 自动选择单双栈监听；客户端补充 `packet-encoding: xudp`。
 - **v2.3.4**：统一各导出文件节点集合（Argo 节点同步写入 `clash.yaml` / `sing-box.json`，与 `links.txt` 一致）；`vless://` 节点名 URL 编码；`gen_short_id` 保证非空；修改 Snell 模式/DNS/IPv6 时同步所有多用户配置并重启对应服务，避免节点参数不一致。

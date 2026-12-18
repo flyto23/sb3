@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.3.6"
+SB_VER="v2.3.7"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -364,24 +364,16 @@ valid_domain() {
 valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
 vless_enabled() { [[ ${VLESS_INSTALLED:-1} == 1 ]]; }
 
-write_config() {
-    local tmp="$SB_CONFIG.tmp"
-    # short_id: always allow empty + configured SID so clients with/without sid both work
-    local sid_json="\"\""
+# VLESS_LISTEN_V6=1 when config actually binds [::] (used by write_outputs to avoid dead V6 links)
+VLESS_LISTEN_V6=0
+
+# Build one Vless inbound JSON object: $1=tag $2=listen address
+_vless_inbound_json() {
+    local tag=$1 listen=$2 sid_json="\"\""
     [[ -n ${REALITY_SID:-} ]] && sid_json="\"\", \"${REALITY_SID}\""
-    local extra_inbound=""
-    mkdir -p "$SB_LOG"
-    # Always bind IPv4 on 0.0.0.0 (never rely on "::" alone — breaks IPv4 when bindv6only=1).
-    # When public IPv6 exists, also bind "::". If kernel has bindv6only=0, force =1 so the
-    # two sockets do not contend for the same port.
-    if [[ -n ${IPV6:-} ]]; then
-        if [[ -w /proc/sys/net/ipv6/bindv6only ]]; then
-            echo 1 >/proc/sys/net/ipv6/bindv6only 2>/dev/null || true
-        fi
-        extra_inbound=$(cat <<EOF
-,
+    cat <<EOF
     {
-      "type": "vless", "tag": "vless-in-v6", "listen": "::", "listen_port": $VLESS_PORT,
+      "type": "vless", "tag": "$tag", "listen": "$listen", "listen_port": $VLESS_PORT,
       "users": [{ "uuid": "$VLESS_UUID", "flow": "xtls-rprx-vision" }],
       "tls": {
         "enabled": true, "server_name": "$REALITY_SNI",
@@ -393,24 +385,48 @@ write_config() {
       }
     }
 EOF
-)
+}
+
+# mode: auto | ipv4 | dual | ipv6
+# auto picks based on IPV6 + bindv6only (read-only, never writes sysctl)
+write_config() {
+    local mode=${1:-auto}
+    local tmp="$SB_CONFIG.tmp" bindv6only=0 body=""
+    mkdir -p "$SB_LOG"
+    [[ -r /proc/sys/net/ipv6/bindv6only ]] && bindv6only=$(tr -d ' \n' </proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)
+
+    if [[ $mode == auto ]]; then
+        if [[ -z ${IPV6:-} ]]; then
+            mode=ipv4
+        elif [[ $bindv6only == 1 ]]; then
+            mode=dual
+        else
+            # bindv6only=0: a single "::" socket accepts IPv4-mapped + IPv6
+            mode=ipv6
+        fi
     fi
+
+    case $mode in
+    dual)
+        body="$(_vless_inbound_json vless-in 0.0.0.0),
+$(_vless_inbound_json vless-in-v6 ::)"
+        VLESS_LISTEN_V6=1
+        ;;
+    ipv6)
+        body="$(_vless_inbound_json vless-in ::)"
+        VLESS_LISTEN_V6=1
+        ;;
+    *)
+        body="$(_vless_inbound_json vless-in 0.0.0.0)"
+        VLESS_LISTEN_V6=0
+        ;;
+    esac
+
     cat >"$tmp" <<EOF
 {
   "log": { "level": "warn", "timestamp": true, "output": "$SB_LOG/access.log" },
   "inbounds": [
-    {
-      "type": "vless", "tag": "vless-in", "listen": "0.0.0.0", "listen_port": $VLESS_PORT,
-      "users": [{ "uuid": "$VLESS_UUID", "flow": "xtls-rprx-vision" }],
-      "tls": {
-        "enabled": true, "server_name": "$REALITY_SNI",
-        "reality": {
-          "enabled": true,
-          "handshake": { "server": "$REALITY_SNI", "server_port": 443 },
-          "private_key": "$REALITY_PVK", "short_id": [$sid_json]
-        }
-      }
-    }${extra_inbound}
+$body
   ],
   "outbounds": [{ "type": "direct", "tag": "direct" }]
 }
@@ -608,25 +624,36 @@ EOF
     esac
 }
 
+_svc_try_start() {
+    unit_ctl stop "$SB_SERVICE" 2>/dev/null || true
+    sleep 0.3
+    unit_ctl start "$SB_SERVICE" || return 1
+    wait_running && wait_port tcp "$VLESS_PORT"
+}
+
 svc_restart() {
-    if is_running; then unit_ctl restart "$SB_SERVICE"
-    else unit_ctl start "$SB_SERVICE"; fi
-    if wait_running && wait_port tcp "$VLESS_PORT"; then
-        return 0
-    fi
-    # Dual-stack bind may fail on some hosts — fall back to IPv4-only and retry once
+    local modes=() m
+    # Prefer working dual-stack; always end with pure IPv4 as last resort
     if [[ -n ${IPV6:-} ]]; then
-        warn "双栈监听启动失败，回退为仅 IPv4 监听并重试..."
-        local tmp_ipv6=$IPV6
-        IPV6=""
-        write_config || { IPV6=$tmp_ipv6; return 1; }
-        IPV6=$tmp_ipv6
-        unit_ctl restart "$SB_SERVICE" || unit_ctl start "$SB_SERVICE"
-        if wait_running && wait_port tcp "$VLESS_PORT"; then
-            ok "已回退为 IPv4 监听，Vless 运行中"
+        local bindv6only=0
+        [[ -r /proc/sys/net/ipv6/bindv6only ]] && bindv6only=$(tr -d ' \n' </proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)
+        if [[ $bindv6only == 1 ]]; then
+            modes=(dual ipv4)
+        else
+            modes=(ipv6 dual ipv4)
+        fi
+    else
+        modes=(ipv4)
+    fi
+    for m in "${modes[@]}"; do
+        write_config "$m" || continue
+        if _svc_try_start; then
+            [[ $m == ipv4 && -n ${IPV6:-} ]] && warn "Vless 仅 IPv4 监听（IPv6 入站不可用，已省略 Vless-v6 节点）"
+            [[ $m == ipv6 ]] && ok "Vless 双栈监听 (::) 已就绪"
+            [[ $m == dual ]] && ok "Vless 双栈监听 (0.0.0.0 + ::) 已就绪"
             return 0
         fi
-    fi
+    done
     warn "sing-box 启动未就绪"
     [[ -f $SB_LOG/access.log ]] && tail -n 20 "$SB_LOG/access.log"
     return 1
@@ -1074,7 +1101,7 @@ save_meta() {
     (
         umask 077
         local k
-        for k in VLESS_PORT VLESS_UUID REALITY_SNI REALITY_PVK REALITY_PBK REALITY_SID VLESS_INSTALLED \
+        for k in VLESS_PORT VLESS_UUID REALITY_SNI REALITY_PVK REALITY_PBK REALITY_SID VLESS_INSTALLED VLESS_LISTEN_V6 \
             SNELL_PORT SNELL_PSK SNELL_DNS SNELL_MODE SNELL_DNS_IP_PREFERENCE SNELL_IPV6_ENABLE SNELL_INSTALLED \
             IPV4 IPV6 V4_COUNTRY V6_COUNTRY \
             ARGO_NODE_PORT ARGO_NODE_UUID ARGO_NODE_PATH ARGO_IP_VERSION ARGO_QUICK_HOST ARGO_DOMAIN; do
@@ -1090,7 +1117,7 @@ load_meta() {
     # shellcheck disable=SC1090
     . "$SB_META"
     : "${VLESS_PORT:=55201}" "${SNELL_PORT:=55301}" "${REALITY_SNI:=www.microsoft.com}"
-    : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${REALITY_SID:=}" "${VLESS_INSTALLED:=1}"
+    : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${REALITY_SID:=}" "${VLESS_INSTALLED:=1}" "${VLESS_LISTEN_V6:=0}"
     : "${SNELL_PSK:=}" "${SNELL_DNS:=}" "${SNELL_MODE:=default}"
     : "${SNELL_DNS_IP_PREFERENCE:=default}" "${SNELL_IPV6_ENABLE:=true}" "${SNELL_INSTALLED:=0}"
     : "${IPV4:=}" "${IPV6:=}" "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
@@ -1338,7 +1365,8 @@ write_outputs() {
         if ((has_v6)); then
             ((has_v4)) && printf '\n'
             printf '#V6\n'
-            vless_enabled && vless_link "[$IPV6]" "$(node_name Vless v6)"
+            # only emit Vless-v6 when inbound actually listens on [::]
+            vless_enabled && [[ ${VLESS_LISTEN_V6:-0} == 1 ]] && vless_link "[$IPV6]" "$(node_name Vless v6)"
             if snell_enabled; then
                 for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
                     ((SNELL_OUT_V6[i])) || continue
@@ -1392,7 +1420,7 @@ EOF
             fi
         fi
         if ((has_v6)); then
-            if vless_enabled; then
+            if vless_enabled && [[ ${VLESS_LISTEN_V6:-0} == 1 ]]; then
                 nm=$(node_name Vless v6); names+=("$nm"); yaml_vless "$nm" "$IPV6"; cnodes+=("$(json_vless "$nm" "$IPV6")")
             fi
             if snell_enabled; then
@@ -1660,13 +1688,13 @@ prompt_snell_params() {
 }
 
 apply_config() {
-    vless_enabled && { write_config || return 1; }
     snell_enabled && { write_snell_main_config || return 1; }
-    write_outputs || return 1
+    # svc_restart calls write_config with best listen mode and sets VLESS_LISTEN_V6
     vless_enabled && { svc_restart || return 1; }
+    save_meta || true
+    write_outputs || return 1
     if snell_enabled; then
         snell_restart_unit "$SB_SNELL_SERVICE" || return 1
-        # restart multi-user units so mode/dns/ipv6 changes take effect for all Snell nodes
         local u svc
         for u in /etc/systemd/system/"${SB_SNELL_SERVICE}"-*.service; do
             [[ -f $u ]] || continue
@@ -1759,8 +1787,18 @@ do_install() {
     if [[ ${SNELL_INSTALLED:-0} != 3 ]]; then
         install_snell && ok "Snell 安装完成" || { warn "Snell 安装失败"; snell_supported && snell_failed=1; }
     fi
+    # persist listen flags (VLESS_LISTEN_V6) set during svc_restart
+    save_meta || true
     write_outputs || warn "客户端配置生成失败"
     remove_old_shortcuts
+    # REALITY 需要服务端能访问握手目标，否则客户端会连上端口但握手失败
+    if vless_enabled && [[ -n $REALITY_SNI ]]; then
+        if ! curl -fsS --connect-timeout 4 --max-time 6 -o /dev/null "https://${REALITY_SNI}" 2>/dev/null \
+            && ! curl -fsS --connect-timeout 4 --max-time 6 -o /dev/null "https://${REALITY_SNI}:443" 2>/dev/null; then
+            warn "无法访问 REALITY 握手目标 https://${REALITY_SNI} ，Vless 可能全部不可用，请更换 SNI（菜单 3）"
+        fi
+    fi
+    warn "请确认云厂商安全组已放行 TCP ${VLESS_PORT}（Vless）与 TCP/UDP ${SNELL_PORT}（Snell）"
     show_result
     return "$snell_failed"
 }

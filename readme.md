@@ -89,6 +89,8 @@ ss -lntup
 sb3 --version
 ```
 
+小内存机器（尤其 `/tmp` 为 tmpfs 的容器）若在更新/安装 sing-box 时被系统 SIGKILL（`Killed`），通常是 OOM。可先用 `dmesg -T | tail -30` 确认，再用 `SB_SKIP_CHECK=1 bash sb3.sh --install` 跳过配置校验后重试。
+
 ## License
 
 [GPL-3.0](LICENSE)

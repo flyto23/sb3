@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.4.5"
+SB_VER="v2.4.6"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -247,22 +247,27 @@ core_install_version() {
     if ! tar -xzf "$tmp/core.tar.gz" -C "$tmp" --strip-components=1; then
         rm -rf "$tmp"; warn "解压 sing-box 失败"; return 1
     fi
+    rm -f "$tmp/core.tar.gz"
     newbin="$tmp/sing-box"
-    if [[ ! -x $newbin ]] || ! "$newbin" version >/dev/null 2>&1; then
-        rm -rf "$tmp"; warn "新版本 sing-box 无法运行，未替换现有核心"; return 1
-    fi
-    if [[ -f $SB_CONFIG ]] && ! "$newbin" check -c "$SB_CONFIG" >/dev/null 2>&1; then
-        rm -rf "$tmp"; warn "新版本 sing-box 配置校验失败，未替换现有核心"; return 1
-    fi
+    [[ -x $newbin ]] || { rm -rf "$tmp"; warn "解压后未找到 sing-box"; return 1; }
     mkdir -p "$SB_DIR/bin" || { rm -rf "$tmp"; return 1; }
+    rm -f "$SB_CORE".new.* 2>/dev/null || true
     staged="$SB_CORE.new.$$"
     if ! install -m 755 "$newbin" "$staged"; then
         rm -rf "$tmp"; rm -f "$staged"; warn "安装 sing-box 失败"; return 1
     fi
-    if ! mv -f "$staged" "$SB_CORE"; then
-        rm -rf "$tmp"; rm -f "$staged"; warn "替换 sing-box 失败"; return 1
-    fi
     rm -rf "$tmp"
+    # 先释放临时文件再执行校验，避免 /tmp 为 tmpfs 时在校验阶段额外占内存
+    if ! "$staged" version >/dev/null 2>&1; then
+        rm -f "$staged"; warn "新版本 sing-box 无法运行，未替换现有核心"; return 1
+    fi
+    if [[ ${SB_SKIP_CHECK:-0} != 1 && -f $SB_CONFIG ]] &&
+        ! "$staged" check -c "$SB_CONFIG" >/dev/null 2>&1; then
+        rm -f "$staged"; warn "新版本 sing-box 配置校验失败，未替换现有核心"; return 1
+    fi
+    if ! mv -f "$staged" "$SB_CORE"; then
+        rm -f "$staged"; warn "替换 sing-box 失败"; return 1
+    fi
     "$SB_CORE" version >/dev/null 2>&1
 }
 

@@ -10,6 +10,19 @@ SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
 SB_CORE_FALLBACK="v1.14.9"
 
 SB_DIR="${SB_DIR:-/etc/sb3}"
+case $SB_DIR in
+*[[:space:]]*) printf '%s\n' "错误: SB_DIR 不能包含空白字符: $SB_DIR" >&2; exit 1 ;;
+esac
+SB_DIR=${SB_DIR%/}
+case $SB_DIR in
+/*) ;;
+*) printf '%s\n' "错误: SB_DIR 必须是绝对路径: $SB_DIR" >&2; exit 1 ;;
+esac
+case $SB_DIR in
+"" | / | /etc | /usr | /bin | /sbin | /lib | /lib64 | /var | /root | /home | /tmp | /boot | /dev | /proc | /sys | /run | /opt)
+    printf '%s\n' "错误: SB_DIR 不能设置为系统目录: $SB_DIR" >&2; exit 1 ;;
+*/../* | */.. | */./* | */.) printf '%s\n' "错误: SB_DIR 不能包含 . 或 .. 路径段: $SB_DIR" >&2; exit 1 ;;
+esac
 SB_CORE="$SB_DIR/bin/sing-box"
 SB_CONFIG="$SB_DIR/config.json"
 SB_META="$SB_DIR/meta.conf"
@@ -83,6 +96,11 @@ err() { echo -e "${C_RED}错误:${C_END} $*" >&2; exit 1; }
 info() { echo -e "${C_CYAN}$*${C_END}"; }
 ok() { echo -e "${C_GREEN}$*${C_END}"; }
 warn() { echo -e "${C_YELLOW}$*${C_END}"; }
+
+sb_cleanup_tmp() {
+    [[ ${BASHPID:-$$} == "$$" ]] || return 0
+    rm -rf -- "$SB_TMP_ROOT" 2>/dev/null || true
+}
 
 pause() { echo; read -rp "按回车继续..." _; }
 clear_screen() { [[ -t 1 ]] && clear 2>/dev/null; return 0; }
@@ -218,23 +236,97 @@ fetch_script() {
     curl -fsSL --retry 3 --connect-timeout 15 -o "$out" "${SB_RAW}?v=$(date +%s)"
 }
 
-install_core() {
-    local ver=$SB_CORE_FALLBACK tmp url libc=""
-    tmp=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || err "mktemp 失败"
+core_install_version() {
+    local ver=$1 tmp url libc="" newbin staged
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || { warn "mktemp 失败"; return 1; }
     [[ $PM == apk ]] && libc="-musl"
     url="https://github.com/SagerNet/sing-box/releases/download/${ver}/sing-box-${ver#v}-linux-${ARCH}${libc}.tar.gz"
-    http_get "$url" "$tmp/core.tar.gz" || { rm -rf "$tmp"; err "sing-box 下载失败: $url"; }
-    tar -xzf "$tmp/core.tar.gz" -C "$tmp" --strip-components=1 || { rm -rf "$tmp"; err "解压 sing-box 失败"; }
-    mkdir -p "$SB_DIR/bin"
-    mv -f "$tmp/sing-box" "$SB_CORE" || { rm -rf "$tmp"; err "安装 sing-box 失败"; }
-    chmod 755 "$SB_CORE"
+    if ! http_get "$url" "$tmp/core.tar.gz"; then
+        rm -rf "$tmp"; warn "sing-box 下载失败: $url"; return 1
+    fi
+    if ! tar -xzf "$tmp/core.tar.gz" -C "$tmp" --strip-components=1; then
+        rm -rf "$tmp"; warn "解压 sing-box 失败"; return 1
+    fi
+    newbin="$tmp/sing-box"
+    if [[ ! -x $newbin ]] || ! "$newbin" version >/dev/null 2>&1; then
+        rm -rf "$tmp"; warn "新版本 sing-box 无法运行，未替换现有核心"; return 1
+    fi
+    if [[ -f $SB_CONFIG ]] && ! "$newbin" check -c "$SB_CONFIG" >/dev/null 2>&1; then
+        rm -rf "$tmp"; warn "新版本 sing-box 配置校验失败，未替换现有核心"; return 1
+    fi
+    mkdir -p "$SB_DIR/bin" || { rm -rf "$tmp"; return 1; }
+    staged="$SB_CORE.new.$$"
+    if ! install -m 755 "$newbin" "$staged"; then
+        rm -rf "$tmp"; rm -f "$staged"; warn "安装 sing-box 失败"; return 1
+    fi
+    if ! mv -f "$staged" "$SB_CORE"; then
+        rm -rf "$tmp"; rm -f "$staged"; warn "替换 sing-box 失败"; return 1
+    fi
     rm -rf "$tmp"
-    "$SB_CORE" version >/dev/null 2>&1 || err "sing-box 无法运行"
+    "$SB_CORE" version >/dev/null 2>&1
+}
+
+install_core() {
+    core_install_version "$SB_CORE_FALLBACK" || err "sing-box 安装失败"
 }
 
 core_ver() {
     [[ -x $SB_CORE ]] || { echo "未安装"; return; }
     "$SB_CORE" version 2>/dev/null | head -n1 | awk '{print $3}'
+}
+
+core_latest_version() {
+    local tag
+    tag=$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'User-Agent: sb3-script' \
+        https://api.github.com/repos/SagerNet/sing-box/releases/latest 2>/dev/null |
+        sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
+    [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z]+)*$ ]] || return 1
+    printf '%s' "$tag"
+}
+
+check_core_update() {
+    local cur latest
+    cur=$(core_ver)
+    latest=$(core_latest_version) || { warn "检查 sing-box 更新失败"; return 1; }
+    info "当前 sing-box: ${cur:-未知}"
+    info "最新 sing-box:  $latest"
+    if [[ "v$cur" == "$latest" ]]; then
+        ok "sing-box 已是最新版本"
+    else
+        warn "有新版本可用: v$cur -> $latest（使用 sb3 --update-core 更新）"
+    fi
+}
+
+update_core() {
+    local cur latest backup="" failed=0
+    cur=$(core_ver)
+    latest=$(core_latest_version) || { warn "检查 sing-box 更新失败"; return 1; }
+    if [[ "v$cur" == "$latest" ]]; then ok "sing-box 已是最新版本"; return 0; fi
+    confirm "更新 sing-box：$cur -> $latest，并重启相关服务？" || return 0
+    if [[ -x $SB_CORE ]]; then
+        backup="$SB_CORE.bak.$$"
+        cp -a "$SB_CORE" "$backup" 2>/dev/null || { warn "无法备份当前核心，已取消升级"; return 1; }
+    fi
+    if ! core_install_version "$latest"; then
+        [[ -n $backup ]] && rm -f "$backup"
+        warn "sing-box 更新失败，保留当前版本"
+        return 1
+    fi
+    vless_enabled && { svc_restart || failed=1; }
+    argo_node_enabled && { argo_node_restart || failed=1; }
+    if ((failed)); then
+        warn "新版本核心未能启动服务，回滚旧核心..."
+        if [[ -n $backup && -f $backup ]]; then
+            mv -f "$backup" "$SB_CORE"
+            chmod 755 "$SB_CORE" 2>/dev/null || true
+            vless_enabled && { svc_restart || true; }
+            argo_node_enabled && { argo_node_restart || true; }
+        fi
+        return 1
+    fi
+    [[ -n $backup ]] && rm -f "$backup"
+    SB_CORE_VER=$(core_ver)
+    ok "sing-box 已更新: $cur -> $latest"
 }
 
 install_self() {
@@ -263,18 +355,29 @@ install_self() {
 
 clean_alias_file() {
     [[ -f $1 ]] || return 0
-    sed -i \
-        -e '/^[[:space:]]*alias[[:space:]]\+sb3=/d' \
-        -e '/^[[:space:]]*alias[[:space:]]\+sing-box=/d' \
-        -e '/^[[:space:]]*alias[[:space:]]\+suoha=/d' \
+    sed -i -E \
+        -e '/^[[:space:]]*alias[[:space:]]+sb3=/d' \
+        -e '/^[[:space:]]*alias[[:space:]]+(sing-box|suoha)=.*(sb3|suoha)/d' \
         "$1" 2>/dev/null
+}
+
+shortcut_is_sb3() {
+    local f=$1 target
+    if [[ -L $f ]]; then
+        target=$(readlink -f "$f" 2>/dev/null) || return 1
+        [[ -n $target && $target == "$SB_DIR/"* ]] && return 0
+        f=$target
+    fi
+    [[ -f $f ]] || return 1
+    grep -q 'SB_REPO="flyto23/sb3"' "$f" 2>/dev/null && return 0
+    grep -q '^# sb3 - 轻量 sing-box' "$f" 2>/dev/null
 }
 
 remove_old_shortcuts() {
     local f
     for f in /usr/local/bin/sing-box /usr/bin/sing-box /usr/local/bin/suoha /usr/bin/suoha; do
-        [[ -L $f ]] && rm -f "$f" && continue
-        [[ -f $f ]] && head -c 2 "$f" 2>/dev/null | grep -q '^#!' && rm -f "$f"
+        [[ -L $f || -f $f ]] || continue
+        shortcut_is_sb3 "$f" && rm -f -- "$f"
     done
     for f in /root/.bashrc /root/.bash_profile /root/.bash_login /root/.profile /root/.zshrc; do
         clean_alias_file "$f"
@@ -289,7 +392,46 @@ valid_ipv4() {
 }
 
 valid_ipv6() {
-    [[ $1 == *:* && $1 =~ ^[0-9a-fA-F:]+$ && $1 != fe80* && $1 != ::1 ]]
+    [[ $1 == *:* ]] || return 1
+    [[ ${1,,} == fe80* || $1 == ::1 ]] && return 1
+    valid_ipv6_addr "$1"
+}
+
+valid_ipv6_addr() {
+    local addr=$1 g n=0 idx=0 total
+    local -a groups=()
+    [[ $addr == *:* && $addr != *[!0-9A-Fa-f:.]* ]] || return 1
+    [[ $addr == *:::* ]] && return 1
+    [[ $addr == :* && $addr != ::* ]] && return 1
+    [[ $addr == *: && $addr != *:: ]] && return 1
+    if [[ $addr == *::* ]]; then
+        [[ ${addr#*::} == *::* ]] && return 1
+        local left=${addr%%::*} right=${addr#*::}
+        local -a lgroups=() rgroups=()
+        [[ -n $left ]] && IFS=: read -r -a lgroups <<<"$left"
+        [[ -n $right ]] && IFS=: read -r -a rgroups <<<"$right"
+        groups=("${lgroups[@]}" "${rgroups[@]}")
+    else
+        IFS=: read -r -a groups <<<"$addr"
+    fi
+    total=${#groups[@]}
+    for g in "${groups[@]}"; do
+        idx=$((idx + 1))
+        if [[ $g == *.* ]]; then
+            [[ $idx -eq $total ]] || return 1
+            valid_ipv4 "$g" || return 1
+            n=$((n + 2))
+        elif [[ $g =~ ^[0-9A-Fa-f]{1,4}$ ]]; then
+            n=$((n + 1))
+        else
+            return 1
+        fi
+    done
+    if [[ $addr == *::* ]]; then
+        ((n < 8))
+    else
+        ((n == 8))
+    fi
 }
 
 fetch_geo() {
@@ -404,7 +546,18 @@ urlencode() {
 }
 
 valid_port() { [[ $1 =~ ^[0-9]+$ ]] && ((10#$1 >= 1 && 10#$1 <= 65535)); }
-valid_domain() { [[ $1 =~ ^[A-Za-z0-9]([A-Za-z0-9.-]*[A-Za-z0-9])?$ && $1 == *.* ]]; }
+valid_dns_name() {
+    local d=$1 label
+    local IFS=.
+    (( ${#d} >= 1 && ${#d} <= 253 )) || return 1
+    [[ $d != .* && $d != *. && $d != *..* ]] || return 1
+    for label in $d; do
+        [[ $label =~ ^[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?$ ]] || return 1
+    done
+    return 0
+}
+
+valid_domain() { [[ $1 == *.* ]] && valid_dns_name "$1"; }
 valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; }
 vless_enabled() { [[ ${VLESS_INSTALLED:-1} == 1 ]]; }
 
@@ -579,10 +732,19 @@ unit_running() {
 
 is_running() { unit_running "$SB_SERVICE" "$SB_CORE" "$SB_CORE run -c $SB_CONFIG"; }
 argo_fixed_running() { unit_running "$SB_ARGO_SERVICE" "$ARGO_BIN" "$ARGO_BIN.*--config $ARGO_CFG"; }
+argo_quick_pid_valid() {
+    local pid=$1 cmd
+    [[ $pid =~ ^[0-9]+$ ]] || return 1
+    kill -0 "$pid" 2>/dev/null || return 1
+    pid_exe_is "$pid" "$ARGO_BIN" || return 1
+    cmd=$(tr '\0' ' ' <"/proc/$pid/cmdline" 2>/dev/null) || return 1
+    [[ $cmd == *"tunnel"* && $cmd == *"--url"* ]]
+}
+
 argo_quick_running() {
     [[ -f $ARGO_PID ]] || return 1
     local pid; pid=$(cat "$ARGO_PID" 2>/dev/null)
-    [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
+    argo_quick_pid_valid "$pid"
 }
 argo_running() { argo_fixed_running || argo_quick_running; }
 argo_node_running() { unit_running "$SB_ARGO_NODE_SERVICE" "$SB_CORE" "$SB_CORE run -c $ARGO_NODE_CONFIG"; }
@@ -609,7 +771,10 @@ port_listening() {
 
 wait_port() {
     local proto=$1 port=$2 i
-    port_check_available || return 0
+    if ! port_check_available; then
+        warn "缺少 ss/netstat，无法确认端口 $port 是否监听"
+        return 0
+    fi
     for ((i = 0; i < 10; i++)); do port_listening "$proto" "$port" && return 0; sleep 1; done
     return 1
 }
@@ -626,6 +791,24 @@ unit_ctl() {
         esac
         ;;
     esac
+}
+
+unit_restart_or_start() {
+    local name=$1 running_fn=$2
+    if "$running_fn"; then
+        unit_ctl restart "$name"
+    else
+        unit_ctl start "$name"
+    fi
+}
+
+unit_wait_active() {
+    local name=$1 i
+    for ((i = 0; i < 10; i++)); do
+        systemctl is-active --quiet "${name}.service" >/dev/null 2>&1 && return 0
+        sleep 1
+    done
+    return 1
 }
 
 unit_remove() {
@@ -751,15 +934,19 @@ update_script() {
 }
 
 change_uuid() {
-    local v; read -rp "新 UUID: " v
+    local v old=$VLESS_UUID; read -rp "新 UUID: " v
     valid_uuid "$v" || { warn "UUID 格式不正确"; pause; return; }
-    VLESS_UUID=$v; commit_change; pause
+    VLESS_UUID=$v
+    if ! commit_change; then VLESS_UUID=$old; restore_after_failed_commit; fi
+    pause
 }
 
 change_vless_sni() {
-    local v; read -rp "新 REALITY SNI: " v
+    local v old=$REALITY_SNI; read -rp "新 REALITY SNI: " v
     valid_domain "$v" || { warn "域名格式不正确"; pause; return; }
-    REALITY_SNI=$v; commit_change; pause
+    REALITY_SNI=$v
+    if ! commit_change; then REALITY_SNI=$old; restore_after_failed_commit; fi
+    pause
 }
 
 modify_vless() {
@@ -933,8 +1120,7 @@ install_argo_node_service() {
 
 argo_node_restart() {
     argo_node_enabled || { warn "Argo 节点未配置"; return 1; }
-    if argo_node_running; then unit_ctl restart "$SB_ARGO_NODE_SERVICE"
-    else unit_ctl start "$SB_ARGO_NODE_SERVICE"; fi
+    unit_restart_or_start "$SB_ARGO_NODE_SERVICE" argo_node_running
     if ! wait_port tcp "$ARGO_NODE_PORT"; then
         warn "Argo 节点服务启动失败"
         [[ -f $SB_LOG/argo-node.log ]] && tail -n 10 "$SB_LOG/argo-node.log"
@@ -962,8 +1148,7 @@ argo_service() {
 argo_svc_start() {
     [[ -f $ARGO_CFG ]] || { warn "固定隧道未配置"; return 1; }
     [[ -f $ARGO_NODE_CONFIG ]] && { argo_node_restart || return 1; }
-    if argo_fixed_running; then unit_ctl restart "$SB_ARGO_SERVICE"
-    else unit_ctl start "$SB_ARGO_SERVICE"; fi
+    unit_restart_or_start "$SB_ARGO_SERVICE" argo_fixed_running
     sleep 2
     if ! argo_fixed_running; then
         warn "cloudflared 启动失败"
@@ -976,9 +1161,11 @@ argo_svc_stop() { unit_ctl stop "$SB_ARGO_SERVICE"; }
 
 argo_quick_stop() {
     local pid
-    if argo_quick_running; then
+    if [[ -f $ARGO_PID ]]; then
         pid=$(cat "$ARGO_PID" 2>/dev/null)
-        kill "$pid" 2>/dev/null
+        if argo_quick_pid_valid "$pid"; then
+            kill "$pid" 2>/dev/null
+        fi
         rm -f "$ARGO_PID"
     fi
     [[ -n ${ARGO_QUICK_HOST:-} ]] && { ARGO_QUICK_HOST=""; save_meta; }
@@ -1013,6 +1200,11 @@ setup_argo_node() {
     install_argo_node_service
     argo_node_restart || return 1
     save_meta
+}
+
+argo_prepare_node() {
+    ARGO_CHOSEN_IPVER=$(choose_argo_ipver) || return 1
+    setup_argo_node "$ARGO_CHOSEN_IPVER" || return 1
 }
 
 vless_ws_link() {
@@ -1056,13 +1248,14 @@ argo_quick() {
     unit_remove "$SB_ARGO_SERVICE"
     rm -f "$ARGO_CFG" "$ARGO_LINKS"
     ARGO_DOMAIN=""; save_meta
-    local ipver host i url
-    ipver=$(choose_argo_ipver) || return 1
+    local host i url
     if argo_quick_running; then
-        kill "$(cat "$ARGO_PID")" 2>/dev/null; rm -f "$ARGO_PID"; sleep 1
+        argo_quick_stop
+        sleep 1
     fi
     ARGO_QUICK_HOST=""; save_meta
-    setup_argo_node "$ipver" || return 1
+    argo_prepare_node || return 1
+    local ipver=$ARGO_CHOSEN_IPVER
     nohup "$ARGO_BIN" tunnel --url "http://localhost:$ARGO_NODE_PORT" --no-autoupdate \
         --edge-ip-version "$ipver" --protocol http2 >"$ARGO_LOG" 2>&1 &
     echo $! >"$ARGO_PID"
@@ -1086,8 +1279,7 @@ argo_fixed() {
     argo_install || return 1
     argo_quick_running && { warn "检测到快速隧道正在运行，已停止快速隧道"; argo_quick_stop; }
     ARGO_QUICK_HOST=""; rm -f "$ARGO_LINKS"; save_meta
-    local domain name tunnel_id ipver
-    ipver=$(choose_argo_ipver) || return 1
+    local domain name tunnel_id
     if [[ ! -f /root/.cloudflared/cert.pem ]]; then
         info "首次使用，请按提示登录 Cloudflare..."
         "$ARGO_BIN" tunnel login || { warn "登录失败"; return 1; }
@@ -1110,7 +1302,7 @@ argo_fixed() {
         [[ $tunnel_id && -f /root/.cloudflared/$tunnel_id.json ]] || { warn "隧道凭据缺失"; return 1; }
     fi
     "$ARGO_BIN" tunnel route dns --overwrite-dns "$name" "$domain" >/dev/null 2>&1 || { warn "绑定域名失败"; return 1; }
-    setup_argo_node "$ipver" || return 1
+    argo_prepare_node || return 1
     ARGO_DOMAIN=$domain
     cat >"$ARGO_CFG" <<EOF
 tunnel: $tunnel_id
@@ -1174,6 +1366,16 @@ argo_delete_tunnel() {
     ok "已删除隧道: $name"
 }
 
+# 仅删除 sb3 固定隧道自己的凭据；~/.cloudflared 下其他 Tunnel 与 cert.pem 保持不动。
+argo_remove_owned_credentials() {
+    local id
+    id=$(awk '/^tunnel:[[:space:]]*[^[:space:]]+/{print $2; exit}' "$ARGO_CFG" 2>/dev/null)
+    if [[ $id =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$ ]]; then
+        rm -f "/root/.cloudflared/${id}.json" 2>/dev/null || true
+        rmdir /root/.cloudflared 2>/dev/null || true
+    fi
+}
+
 argo_uninstall() {
     local prev_batch=${SB_UNIT_BATCH:-0}
     clear_screen
@@ -1190,9 +1392,9 @@ argo_uninstall() {
     sleep 1
     kill_by_exe "$ARGO_BIN" KILL
     kill_by_pattern "$SB_CORE run -c $ARGO_NODE_CONFIG" KILL
+    argo_remove_owned_credentials
     rm -f "$ARGO_BIN" "$ARGO_CFG" "$ARGO_LOG" "$ARGO_PID" "$ARGO_NODE_CONFIG" "$ARGO_LINKS" \
         "/run/${SB_ARGO_SERVICE}.pid" "/run/${SB_ARGO_NODE_SERVICE}.pid"
-    rm -rf /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared
     ARGO_NODE_PORT="" ARGO_NODE_UUID="" ARGO_NODE_PATH="" ARGO_IP_VERSION="4" ARGO_QUICK_HOST="" ARGO_DOMAIN=""
     save_meta; ok "Argo 已卸载"
 }
@@ -1367,7 +1569,7 @@ snell_download_url_for() {
 }
 
 install_snell_binary() {
-    local resolved url tmp_dir zip ver_out=""
+    local resolved url tmp_dir zip ver_out="" staged
     if [[ -x $SB_SNELL_BIN ]]; then
         ver_out=$("$SB_SNELL_BIN" --v 2>&1) || ver_out=""
         [[ ${ver_out,,} == *v6* ]] && return 0
@@ -1386,10 +1588,15 @@ install_snell_binary() {
     if ! unzip -p "$zip" snell-server >"$tmp_dir/snell-server" 2>/dev/null || [[ ! -s $tmp_dir/snell-server ]]; then
         rm -rf "$tmp_dir"; warn "Snell 压缩包解压失败"; return 1
     fi
+    snell_binary_runnable "$tmp_dir/snell-server" || { rm -rf "$tmp_dir"; return 1; }
     mkdir -p "$SB_DIR/bin"
-    install -m 755 "$tmp_dir/snell-server" "$SB_SNELL_BIN" || { rm -rf "$tmp_dir"; warn "写入 Snell 程序失败"; return 1; }
+    staged="$SB_SNELL_BIN.new.$$"
+    install -m 755 "$tmp_dir/snell-server" "$staged" || { rm -rf "$tmp_dir"; rm -f "$staged"; warn "写入 Snell 程序失败"; return 1; }
+    if ! mv -f "$staged" "$SB_SNELL_BIN"; then
+        rm -rf "$tmp_dir"; rm -f "$staged"; warn "替换 Snell 程序失败"; return 1
+    fi
     rm -rf "$tmp_dir"
-    snell_binary_runnable || { rm -f "$SB_SNELL_BIN"; return 1; }
+    snell_binary_runnable || { warn "Snell 程序校验失败"; return 1; }
 }
 
 conf_value() {
@@ -1399,16 +1606,35 @@ conf_value() {
 
 conf_port() { conf_value "$1" listen | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p'; }
 
+atomic_write_file() {
+    local target=$1 mode=${2:-600} tmp
+    tmp="${target}.tmp.$$"
+    if ! cat >"$tmp"; then rm -f "$tmp"; return 1; fi
+    if [[ -f $target ]]; then
+        chmod --reference="$target" "$tmp" 2>/dev/null || chmod "$mode" "$tmp" 2>/dev/null || true
+    else
+        chmod "$mode" "$tmp" 2>/dev/null || true
+    fi
+    chown root:root "$tmp" 2>/dev/null || true
+    mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+}
+
 conf_set() {
-    local tmp rc
-    tmp=$(mktemp "${TMPDIR:-/tmp}/sb3.XXXXXX") || return 1
-    awk -v k="$2" -v v="$3" '
+    local tmp
+    tmp="${1}.tmp.$$"
+    if ! awk -v k="$2" -v v="$3" '
         BEGIN { done = 0 }
         $0 ~ "^[[:space:]]*" k "[[:space:]]*=" && !done { print k " = " v; done = 1; next }
         { print }
         END { if (!done) print k " = " v }
-    ' "$1" >"$tmp" && cat "$tmp" >"$1"
-    rc=$?; rm -f "$tmp"; return $rc
+    ' "$1" >"$tmp"; then
+        rm -f "$tmp"; return 1
+    fi
+    if [[ -f $1 ]]; then
+        chmod --reference="$1" "$tmp" 2>/dev/null || chmod 600 "$tmp" 2>/dev/null || true
+        chown --reference="$1" "$tmp" 2>/dev/null || true
+    fi
+    mv -f "$tmp" "$1" || { rm -f "$tmp"; return 1; }
 }
 
 get_conf_mode() { local mode; mode=$(conf_value "$1" mode); printf '%s' "${mode:-default}"; }
@@ -1434,9 +1660,7 @@ write_snell_conf_file() {
         printf 'mode = %s\n' "$mode"
         printf 'dns-ip-preference = %s\n' "$pref"
         printf 'dns = %s\n' "$dns"
-    } >"$conf_file" || return 1
-    chmod 600 "$conf_file" 2>/dev/null || true
-    chown root:root "$conf_file" 2>/dev/null || true
+    } | atomic_write_file "$conf_file" 600
 }
 
 write_snell_main_config() {
@@ -1469,16 +1693,16 @@ get_system_dns() {
 }
 
 validate_dns_host() {
-    local host="$1" seg old_ifs
+    local host=$1
     if [[ $host =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
-        old_ifs="$IFS"; IFS='.'
-        for seg in $host; do
-            ((seg > 255)) && { IFS="$old_ifs"; return 1; }
-        done
-        IFS="$old_ifs"; return 0
+        valid_ipv4 "$host"
+        return $?
     fi
-    [[ $host == *:* && $host =~ ^[0-9A-Fa-f:.]+$ ]] && return 0
-    [[ $host =~ ^[A-Za-z0-9]([A-Za-z0-9.-]{0,251}[A-Za-z0-9])?$ ]]
+    if [[ $host == *:* ]]; then
+        valid_ipv6_addr "$host"
+        return $?
+    fi
+    valid_dns_name "$host"
 }
 
 validate_dns_input() {
@@ -1511,8 +1735,8 @@ snell_remove_service_user() {
 }
 
 snell_binary_runnable() {
-    local out=""
-    out=$("$SB_SNELL_BIN" --v 2>&1) || { warn "Snell 程序无法运行${out:+: $out}"; return 1; }
+    local bin=${1:-$SB_SNELL_BIN} out=""
+    out=$("$bin" --v 2>&1) || { warn "Snell 程序无法运行${out:+: $out}"; return 1; }
     [[ ${out,,} == *v6* ]] || { warn "Snell 程序版本异常: ${out:-未知}"; return 1; }
 }
 
@@ -1540,13 +1764,9 @@ write_snell_user_service() {
 }
 
 snell_restart_unit() {
-    local svc=$1 i
+    local svc=$1
     systemctl restart "${svc}.service" >/dev/null 2>&1 || return 1
-    for ((i = 0; i < 10; i++)); do
-        systemctl is-active --quiet "${svc}.service" >/dev/null 2>&1 && return 0
-        sleep 1
-    done
-    return 1
+    unit_wait_active "$svc"
 }
 
 # snell_apply_conf_key <conf> <svc> <key> <new_value> <label> [refresh_outputs]
@@ -1895,6 +2115,29 @@ show_result() {
 # ================================================================ 防火墙
 fw_protos() { case "$1" in tcp | udp) printf '%s' "$1" ;; *) printf 'tcp udp' ;; esac; }
 
+fw_atomic_save() {
+    local target=$1 tmp
+    shift
+    [[ -d $(dirname "$target") ]] || return 1
+    tmp=$(mktemp "${target}.XXXXXX") || return 1
+    if ! "$@" >"$tmp" 2>/dev/null; then
+        rm -f "$tmp"
+        return 1
+    fi
+    if [[ -f $target ]]; then
+        chmod --reference="$target" "$tmp" 2>/dev/null || chmod 600 "$tmp" 2>/dev/null || true
+        chown --reference="$target" "$tmp" 2>/dev/null || true
+    else
+        chmod 600 "$tmp" 2>/dev/null || true
+    fi
+    mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+}
+
+fw_owned_path() { printf '%s/.fw_owned/%s_%s_%s' "$SB_DIR" "$1" "$2" "$3"; }
+fw_owned_mark() { mkdir -p "$SB_DIR/.fw_owned" 2>/dev/null && : >"$(fw_owned_path "$1" "$2" "$3")" 2>/dev/null || true; }
+fw_owned_has() { [[ -f $(fw_owned_path "$1" "$2" "$3") ]]; }
+fw_owned_clear() { rm -f "$(fw_owned_path "$1" "$2" "$3")" 2>/dev/null || true; }
+
 fw_iptables_save() {
     command -v iptables-save >/dev/null 2>&1 || return 0
     if [[ ! -d /etc/iptables ]]; then
@@ -1902,33 +2145,36 @@ fw_iptables_save() {
         [[ -d $SB_DIR ]] && : >"$SB_DIR/.fw_iptables_dir_created"
     fi
     [[ ! -e /etc/iptables/rules.v4 && -d $SB_DIR ]] && : >"$SB_DIR/.fw_iptables_v4_created"
-    iptables-save >/etc/iptables/rules.v4 2>/dev/null || true
+    fw_atomic_save /etc/iptables/rules.v4 iptables-save || true
     if command -v ip6tables-save >/dev/null 2>&1; then
         [[ ! -e /etc/iptables/rules.v6 && -d $SB_DIR ]] && : >"$SB_DIR/.fw_iptables_v6_created"
-        ip6tables-save >/etc/iptables/rules.v6 2>/dev/null || true
+        fw_atomic_save /etc/iptables/rules.v6 ip6tables-save || true
     fi
 }
 
 fw_iptables_open() {
-    local port=$1 protos=$2 changed=false t p
+    local port=$1 protos=$2 changed=false t p mark
     for t in iptables ip6tables; do
         command -v "$t" >/dev/null 2>&1 && "$t" -L INPUT -n >/dev/null 2>&1 || continue
         for p in $protos; do
-            "$t" -C INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || {
-                "$t" -I INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 && changed=true
-            }
+            mark="sb3-$port-$p"
+            # 已有同端口放行规则（不论谁创建的）就不再添加；自己加的规则带 comment 标记
+            "$t" -C INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 && continue
+            "$t" -C INPUT -p "$p" --dport "$port" -j ACCEPT -m comment --comment "$mark" >/dev/null 2>&1 && continue
+            "$t" -I INPUT -p "$p" --dport "$port" -j ACCEPT -m comment --comment "$mark" >/dev/null 2>&1 && changed=true
         done
     done
     [[ $changed == true ]] && fw_iptables_save
 }
 
 fw_iptables_close() {
-    local port=$1 protos=$2 changed=false t p
+    local port=$1 protos=$2 changed=false t p mark
     for t in iptables ip6tables; do
         command -v "$t" >/dev/null 2>&1 || continue
         for p in $protos; do
-            while "$t" -C INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1; do
-                "$t" -D INPUT -p "$p" --dport "$port" -j ACCEPT >/dev/null 2>&1 || break
+            mark="sb3-$port-$p"
+            while "$t" -C INPUT -p "$p" --dport "$port" -j ACCEPT -m comment --comment "$mark" >/dev/null 2>&1; do
+                "$t" -D INPUT -p "$p" --dport "$port" -j ACCEPT -m comment --comment "$mark" >/dev/null 2>&1 || break
                 changed=true
             done
         done
@@ -1938,7 +2184,7 @@ fw_iptables_close() {
 
 fw_nft_save() {
     command -v nft >/dev/null 2>&1 && [[ -f /etc/nftables.conf ]] || return 0
-    nft list ruleset >/etc/nftables.conf 2>/dev/null || true
+    fw_atomic_save /etc/nftables.conf nft list ruleset || return 0
     if command -v systemctl >/dev/null 2>&1 && ! systemctl is-enabled --quiet nftables >/dev/null 2>&1; then
         systemctl enable nftables >/dev/null 2>&1 && [[ -d $SB_DIR ]] && : >"$SB_DIR/.fw_nftables_enabled"
     fi
@@ -1966,7 +2212,7 @@ fw_nft_open() {
         [[ -n $family ]] || continue
         for p in $protos; do
             nft list chain "$family" "$table" "$chain" 2>/dev/null | grep -q "$p dport $port .*accept" || {
-                nft insert rule "$family" "$table" "$chain" "$p" dport "$port" accept 2>/dev/null && changed=true
+                nft insert rule "$family" "$table" "$chain" "$p" dport "$port" accept comment "sb3-$port-$p" 2>/dev/null && changed=true
             }
         done
     done <<<"$chains"
@@ -1979,7 +2225,7 @@ fw_nft_close() {
     rules=$(nft -a list ruleset 2>/dev/null | awk -v port="$port" '
         $1 == "table" { family = $2; table = $3; gsub(/[{}]/, "", table) }
         $1 == "chain" { chain = $2; gsub(/[{}]/, "", chain) }
-        ($0 ~ "(tcp|udp) dport " port " .*accept") && /# handle/ { print family " " table " " chain " " $NF }
+        ($0 ~ "(tcp|udp) dport " port " .*accept") && /# handle/ && $0 ~ "sb3-" port "-" { print family " " table " " chain " " $NF }
     ')
     [[ -n $rules ]] || return 0
     while read -r family table chain handle; do
@@ -1991,11 +2237,17 @@ fw_nft_close() {
 open_port() {
     local port=$1 proto=${2:-tcp} protos p; protos=$(fw_protos "$proto")
     if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then
-        for p in $protos; do ufw allow "${port}/${p}" >/dev/null 2>&1 || true; done
+        for p in $protos; do
+            ufw status 2>/dev/null | grep -qE "^${port}/${p}[[:space:]]" && continue
+            ufw allow "${port}/${p}" >/dev/null 2>&1 && fw_owned_mark ufw "$port" "$p"
+        done
         return 0
     fi
     if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        for p in $protos; do firewall-cmd --permanent --add-port="${port}/${p}" >/dev/null 2>&1 || true; done
+        for p in $protos; do
+            firewall-cmd --permanent --query-port="${port}/${p}" >/dev/null 2>&1 && continue
+            firewall-cmd --permanent --add-port="${port}/${p}" >/dev/null 2>&1 && fw_owned_mark firewalld "$port" "$p"
+        done
         firewall-cmd --reload >/dev/null 2>&1 || true
         return 0
     fi
@@ -2008,11 +2260,18 @@ close_port() {
     [[ -n $port ]] || return 0
     protos=$(fw_protos "$proto")
     if command -v ufw >/dev/null 2>&1; then
-        for p in $protos; do ufw delete allow "${port}/${p}" >/dev/null 2>&1 || true; done
-        [[ $proto != tcp && $proto != udp ]] && ufw delete allow "$port" >/dev/null 2>&1 || true
+        for p in $protos; do
+            fw_owned_has ufw "$port" "$p" || continue
+            ufw delete allow "${port}/${p}" >/dev/null 2>&1 || true
+            fw_owned_clear ufw "$port" "$p"
+        done
     fi
     if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then
-        for p in $protos; do firewall-cmd --permanent --remove-port="${port}/${p}" >/dev/null 2>&1 || true; done
+        for p in $protos; do
+            fw_owned_has firewalld "$port" "$p" || continue
+            firewall-cmd --permanent --remove-port="${port}/${p}" >/dev/null 2>&1 || true
+            fw_owned_clear firewalld "$port" "$p"
+        done
         firewall-cmd --reload >/dev/null 2>&1 || true
     fi
     fw_iptables_close "$port" "$protos"
@@ -2170,6 +2429,15 @@ apply_config() {
     return 0
 }
 
+restore_after_failed_commit() {
+    save_meta >/dev/null 2>&1 || true
+    vless_enabled && write_config >/dev/null 2>&1 || true
+    snell_enabled && write_snell_main_config >/dev/null 2>&1 || true
+    write_outputs >/dev/null 2>&1 || true
+    vless_enabled && svc_restart >/dev/null 2>&1 || true
+    snell_enabled && snell_restart_unit "$SB_SNELL_SERVICE" >/dev/null 2>&1 || true
+}
+
 install_snell() {
     local prev=${SNELL_INSTALLED:-0} plen started=0
     snell_supported || { warn "Snell 仅支持 Debian / Ubuntu + systemd，已跳过 Snell 安装"; return 1; }
@@ -2274,7 +2542,12 @@ change_port() {
     [[ $v == "$old" ]] && { ok "端口未改变"; pause; return; }
     port_conflict "$v" "$proto" vless && { warn "端口 $v 已被占用或与其他配置冲突"; pause; return; }
     printf -v "$var" '%s' "$v"
-    if commit_change; then close_port "$old" "$proto"; open_port "$v" "$proto"; fi
+    if commit_change; then
+        close_port "$old" "$proto"; open_port "$v" "$proto"
+    else
+        printf -v "$var" '%s' "$old"
+        restore_after_failed_commit
+    fi
     pause
 }
 
@@ -2285,15 +2558,17 @@ change_snell_port() {
     [[ $v == "$old" ]] && { ok "端口未改变"; pause; return; }
     port_conflict "$v" both snell && { warn "端口 $v 已被占用或与其他配置冲突"; pause; return; }
     SNELL_PORT=$v
-    if commit_change; then close_port "$old" both; open_port "$v" both; fi
+    if commit_change; then
+        close_port "$old" both; open_port "$v" both
+    else
+        SNELL_PORT=$old
+        restore_snell_after_failed_commit
+    fi
     pause
 }
 
 restore_snell_after_failed_commit() {
-    save_meta >/dev/null 2>&1 || true
-    write_snell_main_config >/dev/null 2>&1 || true
-    snell_restart_unit "$SB_SNELL_SERVICE" || true
-    write_outputs >/dev/null 2>&1 || true
+    restore_after_failed_commit
 }
 
 change_snell_psk() {
@@ -2406,14 +2681,21 @@ regenerate() {
     refresh_ips || true
     [[ -z $IPV4 && -z $IPV6 ]] && { warn "无法获取公网 IP"; pause; return; }
     snell_enabled && { snell_check_ipv6 || true; }
+    local old_uuid=$VLESS_UUID old_pvk=$REALITY_PVK old_pbk=$REALITY_PBK old_psk=$SNELL_PSK
     if vless_enabled; then
         VLESS_UUID=$(gen_uuid)
         [[ -n $VLESS_UUID ]] || { warn "生成 UUID 失败"; pause; return; }
         gen_reality
     fi
     snell_enabled && SNELL_PSK=$(gen_psk)
-    save_meta
-    apply_config && { ok "已重新生成"; show_result; } || warn "应用失败"
+    if save_meta && apply_config; then
+        ok "已重新生成"; show_result
+    else
+        VLESS_UUID=$old_uuid REALITY_PVK=$old_pvk REALITY_PBK=$old_pbk
+        SNELL_PSK=$old_psk
+        restore_after_failed_commit
+        warn "应用失败，已回滚"
+    fi
     pause
 }
 
@@ -2821,10 +3103,9 @@ delete_all() {
         /etc/runlevels/*/sb3-argo-node /etc/runlevels/*/sb3-snell-* 2>/dev/null || true
     rm -f /run/"${SB_SERVICE}.pid" /run/"${SB_SNELL_SERVICE}.pid" /run/"${SB_SNELL_SERVICE}"-*.pid \
         /run/"${SB_ARGO_SERVICE}.pid" /run/"${SB_ARGO_NODE_SERVICE}.pid"
+    argo_remove_owned_credentials
     rm -rf "$SB_DIR" /var/log/sb3
-    rm -rf /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared \
-        /root/.config/cloudflared /usr/local/etc/cloudflared
-    rm -rf "${TMPDIR:-/tmp}"/sb3.* 2>/dev/null || true
+    rm -rf "${SB_TMP_BASE:-${TMPDIR:-/tmp}}"/sb3.* 2>/dev/null || true
     remove_old_shortcuts
 
     ((fw_v4_created)) && rm -f /etc/iptables/rules.v4
@@ -2839,7 +3120,7 @@ delete_all() {
     for p in "$SB_DIR" "$SB_BIN" /usr/bin/sb3 /usr/local/bin/sb3.sh \
         "/etc/systemd/system/${SB_SERVICE}.service" "/etc/systemd/system/${SB_SNELL_SERVICE}.service" \
         "/etc/systemd/system/${SB_ARGO_SERVICE}.service" "/etc/systemd/system/${SB_ARGO_NODE_SERVICE}.service" \
-        /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared /var/log/sb3; do
+        /var/log/sb3; do
         [[ -e $p || -L $p ]] && left+=("$p")
     done
     for p in /etc/systemd/system/"${SB_SNELL_SERVICE}"-*.service /etc/init.d/"${SB_SNELL_SERVICE}"-*; do
@@ -2885,6 +3166,7 @@ menu() {
         printf '  %s[2]%s 配置信息        %s[6]%s Argo 管理\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '  %s[3]%s 修改配置        %s[7]%s Snell 多用户\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '  %s[4]%s 增删配置\n' "$C_GREEN" "$C_END"
+        printf '  %s[8]%s 更新 sing-box 核心\n' "$C_GREEN" "$C_END"
         printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
         printf '  %s[88]%s 删除脚本      %s[0]%s 退出脚本\n\n' "$C_RED" "$C_END" "$C_GREEN" "$C_END"
         read -rp "请选择: " c
@@ -2896,6 +3178,7 @@ menu() {
         5) regenerate ;;
         6) argo_menu ;;
         7) snell_multi_user_menu ;;
+        8) update_core; pause ;;
         88) delete_all ;;
         0 | "") echo "已退出"; return ;;
         esac
@@ -2905,9 +3188,23 @@ menu() {
 # ================================================================ 入口
 main() {
     check_root
+    SB_TMP_BASE="${TMPDIR:-/tmp}"
+    SB_TMP_ROOT=$(mktemp -d "$SB_TMP_BASE/sb3.$$.XXXXXX") || err "mktemp 失败"
+    export TMPDIR="$SB_TMP_ROOT"
+    trap sb_cleanup_tmp EXIT
     case ${1:-} in
     -v | --version) echo "sb3 $SB_VER"; return ;;
     install | --install) do_install; return $? ;;
+    --check-core) check_core_update; return $? ;;
+    --update-core)
+        detect_pm
+        detect_arch
+        detect_init
+        [[ -f $SB_META ]] || err "尚未安装 sb3"
+        load_meta
+        update_core
+        return $?
+        ;;
     esac
     if [[ ! -f $SB_META || ! -x $SB_CORE ]]; then
         do_install

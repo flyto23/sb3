@@ -2,9 +2,15 @@
 
 轻量级一体化代理脚本：**sing-box（Vless / REALITY）+ Snell v6 + Cloudflare Argo**。
 
-## 安装
+## 系统要求
 
-需要 root 权限与交互终端：
+- root 权限与交互终端。
+- Debian / Ubuntu：Vless、Snell、Argo 全功能（Snell 仅支持 systemd）。
+- 其他 systemd / OpenRC 系统：仅 Vless / Argo。
+- 架构：Vless / Argo 支持 amd64、arm64、armv7；Snell v6 支持 amd64、i386、aarch64。
+- 依赖：curl、tar、unzip（安装 Snell 时）、ss 或 netstat（端口就绪检测）。
+
+## 安装
 
 ```bash
 curl -fsSL -o sb3.sh https://raw.githubusercontent.com/flyto23/sb3/main/sb3.sh
@@ -16,9 +22,11 @@ bash sb3.sh
 ## 常用命令
 
 ```bash
-sb3              # 进入主菜单
-sb3 --version    # 查看版本
-sb3 --install    # 保留端口与凭据，修复/重装
+sb3                  # 进入主菜单
+sb3 --version        # 查看脚本版本
+sb3 --install        # 保留端口与凭据，修复/重装
+sb3 --check-core     # 检查 sing-box 核心是否有更新
+sb3 --update-core    # 更新 sing-box 核心（校验后替换，失败回滚）
 ```
 
 ## 主菜单
@@ -27,13 +35,13 @@ sb3 --install    # 保留端口与凭据，修复/重装
 1. 更新脚本        5. 重新生成配置
 2. 配置信息        6. Argo 管理
 3. 修改配置        7. Snell 多用户
-4. 增删配置
+4. 增删配置        8. 更新 sing-box 核心
 88. 删除脚本       0. 退出脚本
 ```
 
 ## 文件位置
 
-全部文件统一在 `/etc/sb3`：
+全部文件统一在 `/etc/sb3`（可通过环境变量 `SB_DIR` 指定绝对路径）：
 
 - `links.txt`：Vless 与 Snell 分享链接
 - `sing-box.json`：sing-box 客户端配置（含 Vless + Snell v6）
@@ -42,12 +50,43 @@ sb3 --install    # 保留端口与凭据，修复/重装
 - `argo-links.txt`：Argo 节点分享链接
 - `meta.conf`：端口、凭据与状态（600 权限）
 
+## 更新说明
+
+- **更新 sb3 脚本**：菜单 `1`，只更新管理脚本本身。
+- **更新 sing-box 核心**：菜单 `8` 或 `sb3 --update-core`。核心默认安装 `SB_CORE_FALLBACK` 指定版本；`--check-core` 查询官方最新 release。更新时会先在临时目录校验二进制可运行、并通过现有配置的 `sing-box check`，通过后才替换；相关服务重启失败会回滚旧核心。
+- **Snell 核心**：在安装/重装 Snell 时从 Surge 官方 release notes 解析 v6 版本并做运行校验后安装，没有单独命令。
+- **cloudflared**：首次使用 Argo 时下载到 `/etc/sb3/bin/cloudflared`。
+
+## Argo 说明
+
+- **快速隧道**：临时 `trycloudflare.com` 域名，无需登录；重启或重新创建后失效。
+- **固定隧道**：需要 Cloudflare 登录（`/root/.cloudflared/cert.pem`）、自有域名与 Tunnel。
+- 卸载 Argo 只删除 sb3 自己固定隧道的凭据（按 `argo.yml` 中的 tunnel id）；保留 `cert.pem`、其他 Tunnel 和全局 cloudflared 目录。
+
+## 防火墙
+
+- 按优先级尝试 ufw、firewalld、iptables、nftables 自动放行端口。
+- iptables / nft 添加的规则带 `sb3-<port>-<proto>` 注释标记，卸载时只删除带该标记的规则；ufw / firewalld 的自有规则记录在 `/etc/sb3/.fw_owned`。
+- iptables 持久化通过临时文件原子写入 `/etc/iptables/rules.v4|v6`；nft 仅在系统已有 `/etc/nftables.conf` 时保存。
+- 若系统未检测到上述防火墙工具，脚本不会修改防火墙，请自行放行端口。
+
 ## 说明
 
 - 支持 Debian / Ubuntu（Vless、Snell、Argo 全功能）；其他 systemd / OpenRC 系统仅 Vless / Argo。
 - 客户端使用 Snell v6 需 sing-box ≥ 1.14.0 或支持 `version: 6` 的 mihomo，且 `mode` 与服务端一致。
-- 无可用 IPv6 时自动跳过 IPv6 节点创建。
-- 选择 `88. 删除脚本` 可彻底清理程序、配置、服务、防火墙规则与脚本自身。
+- 无可用 IPv6 时自动跳过 IPv6 节点创建；Snell 可独立开关 IPv4 / IPv6 监听。
+- 选择 `88. 删除脚本` 可清理 sb3 的程序、配置、服务、自己添加的防火墙规则与脚本自身；不会删除不属于 sb3 的 Cloudflare 配置。
+
+## 故障排查
+
+```bash
+systemctl status sb3
+journalctl -u sb3 -n 50 --no-pager
+journalctl -u sb3-snell -n 50 --no-pager
+ss -lntup
+/etc/sb3/bin/sing-box check -c /etc/sb3/config.json
+sb3 --version
+```
 
 ## License
 

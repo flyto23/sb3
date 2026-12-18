@@ -7,7 +7,7 @@ sb3 以 sb2 为主干，合并了 my-snell 的 Snell v6 安装与管理能力，
 - 一个脚本、一个快捷命令：`sb3` 直接进入主菜单
 - 所有程序、配置、日志、证书、导出文件统一放在 `/etc/sb3`
 - Vless 与 Snell 节点统一导出到同一份 `links.txt`、`sing-box.json`、`clash.yaml`
-- 安装时依次询问 Vless 端口、Snell 端口等必要参数，然后先创建 Vless，再创建 Snell
+- 安装时依次询问 Vless 端口、Vless SNI、Snell 端口等必要参数，然后先创建 Vless，再创建 Snell
 - 安装过程只显示简短结果（`Vless 安装完成`、`Snell 安装完成`），不再刷屏输出配置
 - 创建 Snell 前检查 IPv6；不可用时提示 `IPv6 不可用，跳过 IPv6 节点创建`，只创建 IPv4 节点
 - 菜单内置 Snell 多用户、修改配置、状态/重启、Argo 管理
@@ -44,8 +44,8 @@ sb3 --install        # 保留现有端口和凭据，修复 / 重装服务
 脚本按以下顺序询问，直接回车使用括号中的默认值：
 
 1. Vless 端口（默认 `55201`，TCP）
-2. Snell 端口（默认 `55301`，TCP + UDP）
-3. Vless SNI（默认 `www.microsoft.com`）
+2. Vless SNI（默认 `www.microsoft.com`）
+3. Snell 端口（默认 `55301`，TCP + UDP）
 4. Snell DNS 服务器（逗号分隔，留空使用系统 DNS）
 5. Snell 是否启用 IPv6 监听（检测到可用 IPv6 时询问，默认 `Y`）
 6. Snell 加密模式：`default`（默认，推荐）/ `unshaped` / `unsafe-raw`

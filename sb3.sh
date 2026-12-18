@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.0.0"
+SB_VER="v2.0.1"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -2738,8 +2738,8 @@ prompt_install_params() {
     need_tty
     echo
     VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" "" tcp)
-    SNELL_PORT=$(ask_port "Snell 端口" "${SNELL_PORT:-55301}" "$VLESS_PORT" both)
     REALITY_SNI=$(ask_domain "Vless SNI" "${REALITY_SNI:-www.microsoft.com}")
+    SNELL_PORT=$(ask_port "Snell 端口" "${SNELL_PORT:-55301}" "$VLESS_PORT" both)
     echo
     prompt_snell_params
 }

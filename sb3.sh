@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.0.1"
+SB_VER="v2.1.0"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -31,6 +31,7 @@ SB_SNELL_DIR="$SB_DIR/snell"
 SB_SNELL_CONF="$SB_SNELL_DIR/snell-main.conf"
 SB_SNELL_USER="snell"
 SB_SNELL_GROUP="snell"
+SB_CORE_VER=""
 SNELL_V6_FALLBACK="v6.0.0"
 SNELL_RELEASE_NOTES_URL="https://kb.nssurge.com/surge-knowledge-base/release-notes/snell"
 SNELL_RELEASE_NOTES_URL_ZH="https://kb.nssurge.com/surge-knowledge-base/zh/release-notes/snell"
@@ -357,11 +358,18 @@ valid_ipv6() {
 }
 
 fetch_geo() {
-    local v=$1 ip cc out u
+    local v=$1 ip cc out u key val raw
     for u in https://www.cloudflare.com/cdn-cgi/trace https://one.one.one.one/cdn-cgi/trace; do
-        out=$(curl -"$v" -fsS --max-time 5 "$u" 2>/dev/null) || continue
-        ip=$(sed -n 's/^ip=//p' <<<"$out" | tr -d '[:space:]')
-        cc=$(sed -n 's/^loc=//p' <<<"$out" | head -n1 | tr -d '[:space:]' | tr '[:upper:]' '[:lower:]')
+        out=$(curl -"$v" -fsS --connect-timeout 3 --max-time 5 "$u" 2>/dev/null) || continue
+        ip="" cc=""
+        # trace 响应逐行 key=value，纯 Bash 解析，避免为每次探测启动 sed/tr/head
+        while IFS='=' read -r key val; do
+            case $key in
+            ip) ip=${val//[[:space:]]/} ;;
+            loc) cc=${val//[[:space:]]/} ;;
+            esac
+        done <<<"$out"
+        cc=${cc,,}
         if [[ $v == 4 ]] && valid_ipv4 "$ip"; then
             [[ $cc =~ ^[a-z]{2}$ ]] || cc=""
             printf '%s %s' "$ip" "$cc"
@@ -374,23 +382,49 @@ fetch_geo() {
         fi
     done
     if [[ $v == 4 ]]; then
-        ip=$(curl -4 -fsS --max-time 5 https://api.ipify.org 2>/dev/null | tr -d '[:space:]')
+        raw=$(curl -4 -fsS --connect-timeout 3 --max-time 5 https://api.ipify.org 2>/dev/null) || raw=""
+        ip=${raw//[[:space:]]/}
         valid_ipv4 "$ip" && printf '%s xx' "$ip"
     else
-        ip=$(curl -6 -fsS --max-time 5 https://api6.ipify.org 2>/dev/null | tr -d '[:space:]')
+        raw=$(curl -6 -fsS --connect-timeout 3 --max-time 5 https://api6.ipify.org 2>/dev/null) || raw=""
+        ip=${raw//[[:space:]]/}
         valid_ipv6 "$ip" && printf '%s xx' "${ip%%\%*}"
     fi
 }
 
 refresh_ips() {
-    local geo
+    local tmp p4 p6 geo probe_v6=1 v6addrs=""
     IPV4="" IPV6="" V4_COUNTRY="" V6_COUNTRY=""
-    if geo=$(fetch_geo 4); then
+    # 本机根本没有全局 IPv6 地址时直接跳过 v6 外网探测，不浪费超时等待
+    if command -v ip >/dev/null 2>&1; then
+        v6addrs=$(ip -6 addr show scope global 2>/dev/null) || v6addrs=""
+        [[ $v6addrs == *inet6* ]] || probe_v6=0
+    fi
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || return 1
+    # IPv4 与 IPv6 并行探测，低配小机不必串行等两个超时
+    (fetch_geo 4 >"$tmp/v4") &
+    p4=$!
+    if ((probe_v6)); then
+        (fetch_geo 6 >"$tmp/v6") &
+        p6=$!
+    fi
+    wait "$p4" 2>/dev/null || true
+    if ((probe_v6)); then
+        wait "$p6" 2>/dev/null || true
+    fi
+    geo=""
+    IFS= read -r geo <"$tmp/v4" 2>/dev/null || true
+    if [[ -n $geo ]]; then
         read -r IPV4 V4_COUNTRY <<<"$geo"
     fi
-    if geo=$(fetch_geo 6); then
-        read -r IPV6 V6_COUNTRY <<<"$geo"
+    if ((probe_v6)); then
+        geo=""
+        IFS= read -r geo <"$tmp/v6" 2>/dev/null || true
+        if [[ -n $geo ]]; then
+            read -r IPV6 V6_COUNTRY <<<"$geo"
+        fi
     fi
+    rm -rf "$tmp"
     [[ -z ${IPV4:-} && -z ${IPV6:-} ]] && return 1
     return 0
 }
@@ -409,15 +443,6 @@ gen_reality() {
     REALITY_PVK=$(sed -n 's/^PrivateKey:[[:space:]]*//p' <<<"$out")
     REALITY_PBK=$(sed -n 's/^PublicKey:[[:space:]]*//p' <<<"$out")
     [[ -n $REALITY_PVK && -n $REALITY_PBK ]] || err "解析 REALITY 密钥失败"
-}
-
-rand_str() {
-    local n="$1"
-    if command -v openssl >/dev/null 2>&1; then
-        openssl rand -base64 64 2>/dev/null | tr -dc 'A-Za-z0-9' | head -c "$n"
-    else
-        head -c 256 /dev/urandom | LC_ALL=C tr -dc 'A-Za-z0-9' | cut -c1-"$n"
-    fi
 }
 
 esc() {
@@ -468,7 +493,7 @@ write_config() {
     cat >"$tmp" <<EOF
 {
   "log": {
-    "level": "info",
+    "level": "warn",
     "timestamp": true,
     "output": "$SB_LOG/access.log"
   },
@@ -714,13 +739,28 @@ unit_remove() {
     systemd)
         rm -f "/etc/systemd/system/${name}.service"
         rm -rf "/etc/systemd/system/${name}.service.d"
-        systemctl reset-failed "${name}.service" >/dev/null 2>&1 || true
-        systemctl daemon-reload >/dev/null 2>&1
+        if [[ ${SB_UNIT_BATCH:-0} == 1 ]]; then
+            # 批量卸载时只删单元文件，最后统一 daemon-reload / reset-failed
+            SB_UNIT_BATCH_DIRTY=1
+        else
+            systemctl reset-failed "${name}.service" >/dev/null 2>&1 || true
+            systemctl daemon-reload >/dev/null 2>&1
+        fi
         ;;
     openrc)
         rm -f "/etc/init.d/${name}"
         ;;
     esac
+}
+
+unit_remove_flush() {
+    [[ ${SB_UNIT_BATCH_DIRTY:-0} == 1 ]] || return 0
+    SB_UNIT_BATCH_DIRTY=0
+    if [[ ${INIT:-} == systemd ]]; then
+        systemctl daemon-reload >/dev/null 2>&1 || true
+        systemctl reset-failed 'sb3*' >/dev/null 2>&1 || true
+    fi
+    return 0
 }
 
 install_vless_service() {
@@ -1515,11 +1555,16 @@ argo_delete_tunnel() {
 }
 
 argo_uninstall() {
+    local prev_batch=${SB_UNIT_BATCH:-0}
     clear_screen
     section_header "卸载 Argo"
     confirm "卸载 Argo（保留 Vless 与 Snell 主节点）？" || return
+    SB_UNIT_BATCH=1
+    [[ $prev_batch == 1 ]] || SB_UNIT_BATCH_DIRTY=0
     unit_remove "$SB_ARGO_SERVICE"
     unit_remove "$SB_ARGO_NODE_SERVICE"
+    SB_UNIT_BATCH=$prev_batch
+    [[ $prev_batch == 1 ]] || unit_remove_flush
     kill_by_exe "$ARGO_BIN" TERM
     kill_by_pattern "$SB_CORE run -c $ARGO_NODE_CONFIG" TERM
     sleep 1
@@ -1686,48 +1731,45 @@ check_psk_for_v6() {
     return 1
 }
 
-snell_version_sort_key() {
-    printf '%s' "${1#[vV]}" | awk '{
-        ver = $0
-        suffix = ""
-        if (match(ver, /[a-zA-Z]+[0-9]*$/)) {
-            suffix = tolower(substr(ver, RSTART))
-            ver = substr(ver, 1, RSTART - 1)
-        }
-        split(ver, part, ".")
-        stage = 3
-        seq = 0
-        if (suffix != "") {
-            stage = (suffix ~ /^rc/) ? 2 : 1
-            digits = suffix
-            gsub(/[^0-9]/, "", digits)
-            if (digits != "") seq = digits + 0
-        }
-        printf "%03d.%03d.%03d.%d.%04d", part[1], part[2], part[3], stage, seq
-    }'
-}
-
 fetch_snell_release_notes() {
     local notes=""
-    notes=$(curl -fsSL --connect-timeout 5 --max-time 12 "$SNELL_RELEASE_NOTES_URL" 2>/dev/null) || notes=""
+    notes=$(curl -fsSL --compressed --connect-timeout 4 --max-time 8 "$SNELL_RELEASE_NOTES_URL" 2>/dev/null) || notes=""
     if [[ -z $notes ]]; then
-        notes=$(curl -fsSL --connect-timeout 5 --max-time 12 "$SNELL_RELEASE_NOTES_URL_ZH" 2>/dev/null) || notes=""
+        notes=$(curl -fsSL --compressed --connect-timeout 4 --max-time 8 "$SNELL_RELEASE_NOTES_URL_ZH" 2>/dev/null) || notes=""
     fi
     printf '%s' "$notes"
 }
 
 get_latest_snell_v6_version() {
     local ver=""
-    ver=$(fetch_snell_release_notes |
-        grep -oE "snell-server-v6\.[0-9]+\.[0-9]+[a-zA-Z0-9]*" |
-        sed 's/^snell-server-v//' |
-        sort -u |
-        while read -r v; do
-            printf '%s %s\n' "$(snell_version_sort_key "$v")" "$v"
-        done |
-        sort |
-        tail -n 1 |
-        awk '{print $2}')
+    # 一次 awk 完成提取、版本排序键计算和取最大值，去掉逐版本 fork 的子进程
+    ver=$(fetch_snell_release_notes | grep -oE "snell-server-v6\.[0-9]+\.[0-9]+[a-zA-Z0-9]*" | awk '
+        {
+            v = $0
+            sub(/^snell-server-v/, "", v)
+            ver = v
+            suffix = ""
+            if (match(ver, /[a-zA-Z]+[0-9]*$/)) {
+                suffix = tolower(substr(ver, RSTART))
+                ver = substr(ver, 1, RSTART - 1)
+            }
+            split(ver, part, ".")
+            stage = 3
+            seq = 0
+            if (suffix != "") {
+                stage = (suffix ~ /^rc/) ? 2 : 1
+                digits = suffix
+                gsub(/[^0-9]/, "", digits)
+                if (digits != "") seq = digits + 0
+            }
+            key = sprintf("%03d.%03d.%03d.%d.%04d", part[1], part[2], part[3], stage, seq)
+            if (key > best) {
+                best = key
+                bestv = v
+            }
+        }
+        END { print bestv }
+    ')
     if [[ -n $ver ]]; then
         printf 'v%s' "$ver"
     else
@@ -1750,9 +1792,10 @@ snell_download_url_for() {
 }
 
 install_snell_binary() {
-    local resolved url tmp_dir zip
-    if [[ -x $SB_SNELL_BIN ]] && "$SB_SNELL_BIN" --v 2>&1 | grep -qi 'v6'; then
-        return 0
+    local resolved url tmp_dir zip ver_out=""
+    if [[ -x $SB_SNELL_BIN ]]; then
+        ver_out=$("$SB_SNELL_BIN" --v 2>&1) || ver_out=""
+        [[ ${ver_out,,} == *v6* ]] && return 0
     fi
     if ! command -v unzip >/dev/null 2>&1; then
         pkg_install unzip >/dev/null 2>&1 || {
@@ -1776,12 +1819,13 @@ install_snell_binary() {
         warn "Snell 下载失败"
         return 1
     fi
-    if ! unzip -t -q "$zip" >/dev/null 2>&1 || ! unzip -o -q "$zip" -d "$tmp_dir"; then
+    # 直接从压缩包解出 snell-server，少做一次整包校验/写入
+    if ! unzip -p "$zip" snell-server >"$tmp_dir/snell-server" 2>/dev/null; then
         rm -rf "$tmp_dir"
         warn "Snell 压缩包解压失败"
         return 1
     fi
-    if [[ ! -f $tmp_dir/snell-server ]]; then
+    if [[ ! -s $tmp_dir/snell-server ]]; then
         rm -rf "$tmp_dir"
         warn "Snell 压缩包中缺少可执行文件"
         return 1
@@ -1828,10 +1872,6 @@ get_conf_mode() {
 
 conf_ipv6() {
     grep -Eq '^[[:space:]]*listen[[:space:]]*=.*(\[::\]|::0)' "$1" 2>/dev/null
-}
-
-conf_enabled_ipv6() {
-    [[ -n ${IPV6:-} ]] && conf_ipv6 "$1"
 }
 
 build_snell_listen() {
@@ -2143,12 +2183,43 @@ json_snell() {
 EOF
 }
 
+# Snell 配置一次读取，四种导出共用内存缓存，避免每个用户重复 fork grep/sed
+SNELL_OUT_PORTS=()
+SNELL_OUT_PSKS=()
+SNELL_OUT_MODES=()
+SNELL_OUT_V6=()
+SNELL_OUT_READY=0
+
+load_snell_cache() {
+    [[ ${SNELL_OUT_READY:-0} == 1 ]] && return 0
+    SNELL_OUT_PORTS=()
+    SNELL_OUT_PSKS=()
+    SNELL_OUT_MODES=()
+    SNELL_OUT_V6=()
+    local cf port psk mode v6
+    while IFS= read -r cf; do
+        port=$(conf_port "$cf")
+        psk=$(conf_value "$cf" psk)
+        mode=$(get_conf_mode "$cf")
+        [[ -n $port && -n $psk ]] || continue
+        v6=0
+        conf_ipv6 "$cf" && v6=1
+        SNELL_OUT_PORTS+=("$port")
+        SNELL_OUT_PSKS+=("$psk")
+        SNELL_OUT_MODES+=("$mode")
+        SNELL_OUT_V6+=("$v6")
+    done < <(snell_conf_files)
+    SNELL_OUT_READY=1
+    return 0
+}
+
 write_links() {
-    local tmp="$SB_LINKS.tmp" cf port psk mode
+    local tmp="$SB_LINKS.tmp" i port psk mode
     if ! has_nodes; then
         rm -f "$SB_LINKS"
         return 0
     fi
+    load_snell_cache
     {
         if [[ -n ${IPV4:-} ]]; then
             printf '#V4\n'
@@ -2156,13 +2227,12 @@ write_links() {
                 vless_link "$IPV4" "$(node_name Vless v4)"
             fi
             if snell_enabled; then
-                while IFS= read -r cf; do
-                    port=$(conf_port "$cf")
-                    psk=$(conf_value "$cf" psk)
-                    mode=$(get_conf_mode "$cf")
-                    [[ -n $port && -n $psk ]] || continue
+                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                    port=${SNELL_OUT_PORTS[i]}
+                    psk=${SNELL_OUT_PSKS[i]}
+                    mode=${SNELL_OUT_MODES[i]}
                     snell_link "$IPV4" "$port" "$psk" "$mode" "$(snell_node_name v4 "$port")"
-                done < <(snell_conf_files)
+                done
             fi
         fi
         if [[ -n ${IPV6:-} ]]; then
@@ -2172,14 +2242,13 @@ write_links() {
                 vless_link "[$IPV6]" "$(node_name Vless v6)"
             fi
             if snell_enabled; then
-                while IFS= read -r cf; do
-                    conf_ipv6 "$cf" || continue
-                    port=$(conf_port "$cf")
-                    psk=$(conf_value "$cf" psk)
-                    mode=$(get_conf_mode "$cf")
-                    [[ -n $port && -n $psk ]] || continue
+                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                    ((SNELL_OUT_V6[i])) || continue
+                    port=${SNELL_OUT_PORTS[i]}
+                    psk=${SNELL_OUT_PSKS[i]}
+                    mode=${SNELL_OUT_MODES[i]}
                     snell_link "$IPV6" "$port" "$psk" "$mode" "$(snell_node_name v6 "$port")"
-                done < <(snell_conf_files)
+                done
             fi
         fi
     } >"$tmp" || return 1
@@ -2189,12 +2258,13 @@ write_links() {
 
 # Vless 与 Snell 都兼容 mihomo / Clash Meta 的 proxies 列表，统一放在这一个 YAML
 write_clash() {
-    local tmp="$SB_CLASH.tmp" cf port psk mode nm
+    local tmp="$SB_CLASH.tmp" i port psk mode nm
     local names=() n
     if [[ -z ${IPV4:-} && -z ${IPV6:-} ]] || { ! vless_enabled && ! snell_enabled; }; then
         rm -f "$SB_CLASH"
         return 0
     fi
+    load_snell_cache
     {
         cat <<'EOF'
 # generated by sb3
@@ -2220,15 +2290,14 @@ EOF
                 names+=("$(node_name Vless v4)")
             fi
             if snell_enabled; then
-                while IFS= read -r cf; do
-                    port=$(conf_port "$cf")
-                    psk=$(conf_value "$cf" psk)
-                    mode=$(get_conf_mode "$cf")
-                    [[ -n $port && -n $psk ]] || continue
+                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                    port=${SNELL_OUT_PORTS[i]}
+                    psk=${SNELL_OUT_PSKS[i]}
+                    mode=${SNELL_OUT_MODES[i]}
                     nm=$(snell_node_name v4 "$port")
                     yaml_snell "$nm" "$IPV4" "$port" "$psk" "$mode"
                     names+=("$nm")
-                done < <(snell_conf_files)
+                done
             fi
         fi
         if [[ -n ${IPV6:-} ]]; then
@@ -2237,16 +2306,15 @@ EOF
                 names+=("$(node_name Vless v6)")
             fi
             if snell_enabled; then
-                while IFS= read -r cf; do
-                    conf_ipv6 "$cf" || continue
-                    port=$(conf_port "$cf")
-                    psk=$(conf_value "$cf" psk)
-                    mode=$(get_conf_mode "$cf")
-                    [[ -n $port && -n $psk ]] || continue
+                for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                    ((SNELL_OUT_V6[i])) || continue
+                    port=${SNELL_OUT_PORTS[i]}
+                    psk=${SNELL_OUT_PSKS[i]}
+                    mode=${SNELL_OUT_MODES[i]}
                     nm=$(snell_node_name v6 "$port")
                     yaml_snell "$nm" "$IPV6" "$port" "$psk" "$mode"
                     names+=("$nm")
-                done < <(snell_conf_files)
+                done
             fi
         fi
         printf 'proxy-groups:\n'
@@ -2271,35 +2339,34 @@ EOF
 
 # Surge 无法使用这里的 Vless 出站格式，所以该文件只列出 Snell 节点作为附赠导出
 write_surge() {
-    local tmp="$SB_SURGE.tmp" cf port psk mode nm
+    local tmp="$SB_SURGE.tmp" i port psk mode nm
     if ! snell_enabled || [[ -z ${IPV4:-} && -z ${IPV6:-} ]]; then
         rm -f "$SB_SURGE"
         return 0
     fi
+    load_snell_cache
     {
         printf '# generated by sb3 (Snell)\n'
         if [[ -n ${IPV4:-} ]]; then
-            while IFS= read -r cf; do
-                port=$(conf_port "$cf")
-                psk=$(conf_value "$cf" psk)
-                mode=$(get_conf_mode "$cf")
-                [[ -n $port && -n $psk ]] || continue
+            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                port=${SNELL_OUT_PORTS[i]}
+                psk=${SNELL_OUT_PSKS[i]}
+                mode=${SNELL_OUT_MODES[i]}
                 nm=$(snell_node_name v4 "$port")
                 printf '%s = snell, %s, %s, psk = %s, version = 6, mode = %s, reuse = true, tfo = true\n' \
                     "$nm" "$IPV4" "$port" "$psk" "$mode"
-            done < <(snell_conf_files)
+            done
         fi
         if [[ -n ${IPV6:-} ]]; then
-            while IFS= read -r cf; do
-                conf_ipv6 "$cf" || continue
-                port=$(conf_port "$cf")
-                psk=$(conf_value "$cf" psk)
-                mode=$(get_conf_mode "$cf")
-                [[ -n $port && -n $psk ]] || continue
+            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                ((SNELL_OUT_V6[i])) || continue
+                port=${SNELL_OUT_PORTS[i]}
+                psk=${SNELL_OUT_PSKS[i]}
+                mode=${SNELL_OUT_MODES[i]}
                 nm=$(snell_node_name v6 "$port")
                 printf '%s = snell, [%s], %s, psk = %s, version = 6, mode = %s, reuse = true, tfo = true\n' \
                     "$nm" "$IPV6" "$port" "$psk" "$mode"
-            done < <(snell_conf_files)
+            done
         fi
     } >"$tmp" || return 1
     mv -f "$tmp" "$SB_SURGE"
@@ -2309,7 +2376,8 @@ write_surge() {
 build_client_nodes() {
     CLIENT_NAMES=()
     CLIENT_NODES=()
-    local cf port psk mode nm
+    local i port psk mode nm
+    load_snell_cache
     if [[ -n ${IPV4:-} ]]; then
         if vless_enabled; then
             nm=$(node_name Vless v4)
@@ -2317,15 +2385,14 @@ build_client_nodes() {
             CLIENT_NODES+=("$(json_vless "$nm" "$IPV4")")
         fi
         if snell_enabled; then
-            while IFS= read -r cf; do
-                port=$(conf_port "$cf")
-                psk=$(conf_value "$cf" psk)
-                mode=$(get_conf_mode "$cf")
-                [[ -n $port && -n $psk ]] || continue
+            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                port=${SNELL_OUT_PORTS[i]}
+                psk=${SNELL_OUT_PSKS[i]}
+                mode=${SNELL_OUT_MODES[i]}
                 nm=$(snell_node_name v4 "$port")
                 CLIENT_NAMES+=("$nm")
                 CLIENT_NODES+=("$(json_snell "$nm" "$IPV4" "$port" "$psk" "$mode")")
-            done < <(snell_conf_files)
+            done
         fi
     fi
     if [[ -n ${IPV6:-} ]]; then
@@ -2335,16 +2402,15 @@ build_client_nodes() {
             CLIENT_NODES+=("$(json_vless "$nm" "$IPV6")")
         fi
         if snell_enabled; then
-            while IFS= read -r cf; do
-                conf_ipv6 "$cf" || continue
-                port=$(conf_port "$cf")
-                psk=$(conf_value "$cf" psk)
-                mode=$(get_conf_mode "$cf")
-                [[ -n $port && -n $psk ]] || continue
+            for ((i = 0; i < ${#SNELL_OUT_PORTS[@]}; i++)); do
+                ((SNELL_OUT_V6[i])) || continue
+                port=${SNELL_OUT_PORTS[i]}
+                psk=${SNELL_OUT_PSKS[i]}
+                mode=${SNELL_OUT_MODES[i]}
                 nm=$(snell_node_name v6 "$port")
                 CLIENT_NAMES+=("$nm")
                 CLIENT_NODES+=("$(json_snell "$nm" "$IPV6" "$port" "$psk" "$mode")")
-            done < <(snell_conf_files)
+            done
         fi
     fi
 }
@@ -2401,6 +2467,8 @@ EOF
 }
 
 write_outputs() {
+    SNELL_OUT_READY=0
+    load_snell_cache
     write_links || return 1
     write_clash || return 1
     write_surge || return 1
@@ -2977,6 +3045,14 @@ change_snell_port() {
     pause
 }
 
+# 修改主配置失败时统一回滚：恢复旧值后重写配置、重启并刷新导出
+restore_snell_after_failed_commit() {
+    save_meta >/dev/null 2>&1 || true
+    write_snell_main_config >/dev/null 2>&1 || true
+    snell_restart_unit "$SB_SNELL_SERVICE" || true
+    write_outputs >/dev/null 2>&1 || true
+}
+
 change_snell_psk() {
     local old=$SNELL_PSK v
     read -rp "新 PSK（12-255 字节，直接回车随机生成）: " v
@@ -2988,10 +3064,7 @@ change_snell_psk() {
     SNELL_PSK=$v
     if ! commit_change; then
         SNELL_PSK=$old
-        save_meta
-        write_snell_main_config >/dev/null 2>&1 || true
-        snell_restart_unit "$SB_SNELL_SERVICE" || true
-        write_outputs >/dev/null 2>&1 || true
+        restore_snell_after_failed_commit
     fi
     pause
 }
@@ -3006,10 +3079,7 @@ change_snell_dns() {
     fi
     if ! commit_change; then
         SNELL_DNS=$old
-        save_meta
-        write_snell_main_config >/dev/null 2>&1 || true
-        snell_restart_unit "$SB_SNELL_SERVICE" || true
-        write_outputs >/dev/null 2>&1 || true
+        restore_snell_after_failed_commit
     fi
     pause
 }
@@ -3024,10 +3094,7 @@ change_snell_mode() {
     fi
     if ! commit_change; then
         SNELL_MODE=$old
-        save_meta
-        write_snell_main_config >/dev/null 2>&1 || true
-        snell_restart_unit "$SB_SNELL_SERVICE" || true
-        write_outputs >/dev/null 2>&1 || true
+        restore_snell_after_failed_commit
     fi
     echo "  Snell 加密模式已设为 $SNELL_MODE，客户端 mode 需与服务端一致"
     pause
@@ -3062,10 +3129,7 @@ change_snell_ipv6() {
         fi
     else
         SNELL_IPV6_ENABLE=$old
-        save_meta
-        write_snell_main_config >/dev/null 2>&1 || true
-        snell_restart_unit "$SB_SNELL_SERVICE" || true
-        write_outputs >/dev/null 2>&1 || true
+        restore_snell_after_failed_commit
     fi
     pause
 }
@@ -3132,7 +3196,7 @@ show_info() {
     else
         echo "Snell 状态: ${C_GREY}未安装${C_END}"
     fi
-    echo "sing-box: $(core_ver)"
+    echo "sing-box: ${SB_CORE_VER:-$(core_ver)}"
     echo
     [[ -f $SB_LINKS ]] || write_outputs
     show_result
@@ -3273,12 +3337,12 @@ snell_collect_ports() {
 }
 
 remove_snell_files() {
-    local ports=() port svc u i
+    local ports=() port svc u i prev_batch=${SB_UNIT_BATCH:-0}
+    SB_UNIT_BATCH=1
+    [[ $prev_batch == 1 ]] || SB_UNIT_BATCH_DIRTY=0
     mapfile -t ports < <(snell_collect_ports | sort -un)
     unit_remove "$SB_SNELL_SERVICE"
-    for port in "${ports[@]}"; do
-        unit_remove "${SB_SNELL_SERVICE}-${port}"
-    done
+    # 多用户单元按文件统一收集，避免按端口再重复 stop/disable 一次
     for u in /etc/systemd/system/"${SB_SNELL_SERVICE}"-*.service; do
         [[ -f $u ]] || continue
         svc=${u##*/}
@@ -3296,10 +3360,8 @@ remove_snell_files() {
     done
     rm -rf "$SB_SNELL_DIR"
     rm -rf /etc/systemd/system/"${SB_SNELL_SERVICE}"-*.service.d 2>/dev/null || true
-    if [[ ${INIT:-} == systemd ]]; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl reset-failed 'sb3-snell*' >/dev/null 2>&1 || true
-    fi
+    SB_UNIT_BATCH=$prev_batch
+    [[ $prev_batch == 1 ]] || unit_remove_flush
     snell_remove_service_user
     return 0
 }
@@ -3866,7 +3928,7 @@ show_service_status() {
     else
         echo "  Snell 状态: ${C_GREY}未安装${C_END}"
     fi
-    echo "  sing-box: $(core_ver)"
+    echo "  sing-box: ${SB_CORE_VER:-$(core_ver)}"
     if [[ -x $ARGO_BIN ]]; then
         printf '  Argo: %s\n' "$(argo_state)"
     fi
@@ -3930,6 +3992,7 @@ delete_all() {
     local snell_ports=()
     local fw_dir_created=0 fw_v4_created=0 fw_v6_created=0 fw_nft_enabled=0
     local snell_user_created=0 snell_group_created=0
+    local prev_unit_batch=${SB_UNIT_BATCH:-0}
     echo -e "${C_RED}${C_BOLD}警告: 将删除 sb3 脚本、Vless/Snell/Argo 的程序、服务、配置、日志、"
     echo -e "防火墙放行、cloudflared 登录文件、snell 系统用户以及脚本自身，且不可恢复。${C_END}"
     read -rp "确认删除? [y/N]: " ans
@@ -3944,11 +4007,10 @@ delete_all() {
     mapfile -t snell_ports < <(snell_collect_ports | sort -un)
 
     info "停止并删除服务"
+    SB_UNIT_BATCH=1
+    SB_UNIT_BATCH_DIRTY=0
     unit_remove "$SB_SERVICE"
     unit_remove "$SB_SNELL_SERVICE"
-    for port in "${snell_ports[@]}"; do
-        unit_remove "${SB_SNELL_SERVICE}-${port}"
-    done
     unit_remove "$SB_ARGO_SERVICE"
     unit_remove "$SB_ARGO_NODE_SERVICE"
     # 清掉任何残留的 sb3-snell-<port> 单元（例如配置已丢失的孤儿单元）
@@ -3958,6 +4020,8 @@ delete_all() {
         svc=${svc%.service}
         [[ $svc == "${SB_SNELL_SERVICE}-"* ]] && unit_remove "$svc"
     done
+    SB_UNIT_BATCH=$prev_unit_batch
+    [[ $prev_unit_batch == 1 ]] || unit_remove_flush
 
     kill_by_exe "$SB_CORE" TERM
     kill_by_exe "$SB_SNELL_BIN" TERM
@@ -4017,10 +4081,6 @@ delete_all() {
     rm -rf /root/.cloudflared /etc/cloudflared /root/.cache/cloudflared \
         /root/.config/cloudflared /usr/local/etc/cloudflared
     rm -rf "${TMPDIR:-/tmp}"/sb3.* 2>/dev/null || true
-    if [[ ${INIT:-} == systemd ]]; then
-        systemctl daemon-reload >/dev/null 2>&1 || true
-        systemctl reset-failed sb3 sb3-snell sb3-argo sb3-argo-node 'sb3-snell-*' >/dev/null 2>&1 || true
-    fi
     remove_old_shortcuts
 
     # 回收脚本自己创建的防火墙持久化文件/服务状态
@@ -4078,7 +4138,7 @@ delete_all() {
 # ================================================================ 主菜单
 menu_header() {
     printf '\n  %s%ssb3%s %s%s%s  %s·%s  %ssing-box %s%s\n' \
-        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$SB_VER" "$C_END" "$C_GREY" "$C_END" "$C_GREY" "$(core_ver)" "$C_END"
+        "$C_BOLD" "$C_CYAN" "$C_END" "$C_GREY" "$SB_VER" "$C_END" "$C_GREY" "$C_END" "$C_GREY" "${SB_CORE_VER:-未知}" "$C_END"
     printf '  %s──────────────────────────────────────────────%s\n' "$C_GREY" "$C_END"
     printf '  %-10s %s%-13s%s  %s\n' "Vless" "$C_GREY" "${VLESS_PORT}/tcp" "$C_END" "$(vless_state)"
     printf '  %-10s %s%-13s%s  %s\n' "Snell" "$C_GREY" "${SNELL_PORT}/tcp+udp" "$C_END" "$(snell_state)"
@@ -4141,6 +4201,8 @@ main() {
     detect_arch
     detect_init
     load_meta
+    # 只在启动时读取一次内核版本，菜单每次重绘不再执行 sing-box 进程
+    SB_CORE_VER=$(core_ver)
     if [[ -n $IPV4 && -z $V4_COUNTRY ]] || [[ -n $IPV6 && -z $V6_COUNTRY ]]; then
         refresh_ips
         save_meta

@@ -13,6 +13,17 @@ sb3 以 sb2 为主干，合并了 my-snell 的 Snell v6 安装与管理能力，
 - 菜单内置 Snell 多用户、修改配置、状态/重启、Argo 管理
 - `88. 删除脚本` 会彻底清理脚本产生的服务、程序、配置、防火墙放行、系统用户、临时文件、快捷命令和脚本自身
 
+## v2.2.0 NAT / 弱网小机强化
+
+- **安装不再像卡死**：只增加少量简短阶段提示（环境检查、下载、创建服务等），同时写入 `/etc/sb3/log/install.log`；即使 SSH 断开或进程被终止，也能从日志看到最后执行到哪一步
+- **下载可断点续传**：sing-box 与 Snell 安装包下载到 `/etc/sb3/.cache`，遇到断网、超时或进程被终止时保留未完成文件；重新运行 `bash sb3.sh` 或 `sb3 --install` 会从已下载字节继续，不再从头重下
+- **硬超时与低速保护**：所有下载都有总超时与连接超时；连续 30 秒速度低于约 512B/s 会自动中止并保留断点，避免无限挂起。可用环境变量调整：`SB_DOWNLOAD_TIMEOUT`（sing-box，默认 900 秒）、`SB_SNELL_DOWNLOAD_TIMEOUT`（Snell，默认 600 秒）
+- **减少解压依赖**：Snell 压缩包优先用现有 `unzip`，没有时依次尝试 `python3` zipfile、`bsdtar`、`busybox unzip`，都没有才自动安装 `unzip`；不再为解压强制走一遍较重的装包流程
+- **apt 不再无限等待**：自动安装依赖时会给 apt 设置锁等待上限与命令超时，并提示正在安装缺失依赖；apt 安装/更新分别可用 `SB_APT_TIMEOUT`（默认 300 秒）和 `SB_APT_UPDATE_TIMEOUT`（默认 180 秒）调整
+- **低内存保护**：当检测到总内存低于 512MB 时，自动按内存的四分之一为 Go 版 `sing-box`（Vless 与 Argo 节点服务）设置 `GOMEMLIMIT`（下限 24MiB、上限 128MiB，例如 128MB 机器为 32MiB），降低运行中被 OOM 终止的概率；不会给 Snell 或其他进程强加内存限制
+- **内置自检**：新增 `sb3 --doctor` / `bash sb3.sh --doctor`，不改动系统，输出系统/架构/初始化方式、内存、磁盘、解压与下载工具、GitHub / Snell 源连通性、IPv4 / IPv6 出口探测以及最近安装阶段日志
+- 需要更安静的输出时可在命令前加 `SB_QUIET=1`：只隐藏阶段提示，最终安装结果和错误仍会显示，阶段日志仍会记录
+
 ## v2.1.0 性能优化（适配低配置 VPS）
 
 - **IPv4 / IPv6 探测并行执行**，不再串行等待两组超时；本机没有全局 IPv6 地址时直接跳过 v6 外网探测，无 IPv6 的小机安装更快
@@ -47,6 +58,7 @@ sb3
 ```bash
 sb3 --version        # 查看脚本版本
 sb3 --install        # 保留现有端口和凭据，修复 / 重装服务
+sb3 --doctor         # 环境、网络连通性与最近安装阶段自检
 ```
 
 > 如果服务器上还装有旧版 sb2 或 my-snell，请先用旧脚本自带的卸载功能清理旧版本，再安装 sb3。sb3 使用独立的 `/etc/sb3`、服务名 `sb3*` 和 `sb3` 命令，不会自动迁移或清理旧版本。
@@ -116,10 +128,11 @@ sb3 安装完成，输入 sb3 进入主菜单
 | `/etc/sb3/sing-box.json` | sing-box 客户端配置，同一份 `outbounds` 同时包含 Vless 和 Snell |
 | `/etc/sb3/clash.yaml` | mihomo / Clash Meta 客户端配置，同一份 `proxies` 同时包含 Vless 和 Snell |
 | `/etc/sb3/surge.conf` | Surge 附赠导出，只列出 Snell 节点（Surge 语法与 YAML/JSON 不同） |
+| `/etc/sb3/.cache/` | sing-box / Snell 安装包下载缓存与断点文件；安装成功自动删除，失败则保留供下次续传，卸载时随 `/etc/sb3` 一起清理 |
 | `/etc/sb3/argo-node.json` | Argo 本地 WS 入站配置 |
 | `/etc/sb3/argo.yml` | Argo 固定隧道配置（仅固定隧道模式） |
 | `/etc/sb3/argo-links.txt` | Argo 节点分享链接（TLS 443 与非 TLS 80 备用） |
-| `/etc/sb3/log/` | Vless / Argo 日志 |
+| `/etc/sb3/log/` | Vless / Argo 日志与最近的安装阶段记录 `install.log` |
 
 快捷命令：`/usr/local/bin/sb3`（符号链接，指向 `/etc/sb3/sb3.sh`）。
 
@@ -235,6 +248,20 @@ jp-Snell-v6-55302
 > 只卸载 sb3。旧版 sb2 / my-snell 的文件、服务和命令不属于 sb3 产生的内容，不会被清理；如需清理请使用对应旧脚本。
 
 ## 常见问题
+
+### 安装卡住、很慢或被终止怎么办
+
+1. 另开一个 SSH 窗口查看安装到了哪一步：
+
+   ```bash
+   tail -n 30 /etc/sb3/log/install.log
+   ```
+
+   也可以先运行 `sb3 --doctor`（尚未安装时用 `bash sb3.sh --doctor`）查看内存、磁盘、解压工具、GitHub / Snell 源连通性和最近日志。
+2. 如果停在下载：直接重新运行 `bash sb3.sh` 或 `sb3 --install`，会自动从 `/etc/sb3/.cache` 里保留的断点继续；已安装好的 sing-box / Snell 二进制会跳过，不会重复下载。网络特别慢时可用 `SB_DOWNLOAD_TIMEOUT=1800 bash sb3.sh` 放宽超时。
+3. 如果提示 GitHub 或 Snell 源不通：先确认服务器能访问对应下载源（`sb3 --doctor`），或改善网络后重跑；脚本会保留已下载的字节。
+4. 如果日志停在“安装缺失依赖”：通常是 apt 源慢或被其他 apt 进程占用。脚本已把锁等待限制在 60 秒并为安装/更新设置超时；也可以提前手动安装 `curl tar unzip ca-certificates iproute2` 后重跑。
+5. 如果进程被系统直接 `Killed`：多为小内存 VPS 触发 OOM。v2.2.0 会对小于 512MB 内存的机器自动为 sing-box 启用 `GOMEMLIMIT`；如仍被杀，可先关闭其他占用内存的程序、增加 swap 或升级内存后再安装。
 
 ### Snell 启动失败怎么排查
 

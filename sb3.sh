@@ -3,11 +3,11 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.4.1"
+SB_VER="v2.4.2"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
-SB_CORE_FALLBACK="v1.14.9"
+SB_CORE_FALLBACK="v1.12.25"
 
 SB_DIR="${SB_DIR:-/etc/sb3}"
 case $SB_DIR in

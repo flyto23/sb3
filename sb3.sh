@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.3.3"
+SB_VER="v2.3.4"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -318,7 +318,15 @@ gen_short_id() {
     if [[ ! $sid =~ ^[0-9a-f]{8}$ ]]; then
         sid=$(od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
     fi
-    printf '%s' "${sid:-}"
+    if [[ ! $sid =~ ^[0-9a-f]{8}$ ]]; then
+        # last-resort: 4 bytes from /dev/urandom via printf/hexdump-style
+        sid=$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
+    fi
+    if [[ ! $sid =~ ^[0-9a-f]{8}$ ]]; then
+        # deterministic-enough fallback so SID is never empty (avoids mismatched empty short_id)
+        sid=$(printf '%08x' "$((RANDOM * RANDOM + $$ + $(date +%s)))" 2>/dev/null | head -c 8)
+    fi
+    printf '%s' "${sid:-00000000}"
 }
 
 valid_short_id() {
@@ -400,7 +408,7 @@ vless_link() {
     local sid_param=""
     [[ -n ${REALITY_SID:-} ]] && sid_param="&sid=${REALITY_SID}"
     printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s%s&type=tcp#%s\n' \
-        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$sid_param" "$2"
+        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$sid_param" "$(urlencode "$2")"
 }
 
 yaml_vless() {
@@ -1162,6 +1170,23 @@ write_snell_main_config() {
     local listen="0.0.0.0:${SNELL_PORT}"
     [[ $SNELL_IPV6_ENABLE == true ]] && listen="0.0.0.0:${SNELL_PORT},[::]:${SNELL_PORT}"
     write_snell_conf_file "$SB_SNELL_CONF" "$listen" "$SNELL_PSK" "$SNELL_DNS" "$SNELL_MODE" "$SNELL_DNS_IP_PREFERENCE"
+    # keep multi-user confs in sync (mode / dns / ipv6 listen) so all Snell nodes stay consistent
+    sync_snell_multi_user_confs
+}
+
+# Propagate main mode/DNS/preference/IPv6 listen style to every multi-user conf (PSK & port stay per-user)
+sync_snell_multi_user_confs() {
+    local cf port psk listen
+    [[ -d $SB_SNELL_DIR ]] || return 0
+    for cf in "$SB_SNELL_DIR"/snell-*.conf; do
+        [[ -f $cf && $cf != "$SB_SNELL_CONF" ]] || continue
+        port=$(conf_port "$cf")
+        psk=$(conf_value "$cf" psk)
+        [[ -n $port && -n $psk ]] || continue
+        listen="0.0.0.0:${port}"
+        [[ ${SNELL_IPV6_ENABLE:-false} == true && -n ${IPV6:-} ]] && listen="0.0.0.0:${port},[::]:${port}"
+        write_snell_conf_file "$cf" "$listen" "$psk" "${SNELL_DNS:-$(get_system_dns)}" "${SNELL_MODE:-default}" "${SNELL_DNS_IP_PREFERENCE:-default}"
+    done
 }
 
 write_snell_service_unit() {
@@ -1348,6 +1373,51 @@ EOF
 )")
                 done
             fi
+        fi
+        # Argo nodes (VLESS+WS) — keep exports consistent with links.txt
+        if [[ -n $argo_host && -n $ARGO_NODE_UUID && -n $ARGO_NODE_PATH ]]; then
+            nm="${argo_nm:-$(argo_node_name)}"
+            names+=("$nm")
+            cat <<EOF
+  - name: "$nm"
+    type: vless
+    server: "$argo_host"
+    port: 443
+    uuid: "$ARGO_NODE_UUID"
+    network: ws
+    tls: true
+    servername: "$argo_host"
+    client-fingerprint: chrome
+    ws-opts:
+      path: "$ARGO_NODE_PATH"
+      headers:
+        Host: "$argo_host"
+    udp: true
+EOF
+            cnodes+=("$(cat <<EOF
+  { "type": "vless", "tag": "$nm", "server": "$argo_host", "server_port": 443, "uuid": "$ARGO_NODE_UUID", "tls": { "enabled": true, "server_name": "$argo_host", "utls": { "enabled": true, "fingerprint": "chrome" } }, "transport": { "type": "ws", "path": "$ARGO_NODE_PATH", "headers": { "Host": "$argo_host" } } }
+EOF
+)")
+            nm="${argo_nm:-$(argo_node_name)}-80"
+            names+=("$nm")
+            cat <<EOF
+  - name: "$nm"
+    type: vless
+    server: "$argo_host"
+    port: 80
+    uuid: "$ARGO_NODE_UUID"
+    network: ws
+    tls: false
+    ws-opts:
+      path: "$ARGO_NODE_PATH"
+      headers:
+        Host: "$argo_host"
+    udp: true
+EOF
+            cnodes+=("$(cat <<EOF
+  { "type": "vless", "tag": "$nm", "server": "$argo_host", "server_port": 80, "uuid": "$ARGO_NODE_UUID", "transport": { "type": "ws", "path": "$ARGO_NODE_PATH", "headers": { "Host": "$argo_host" } } }
+EOF
+)")
         fi
         printf 'proxy-groups:\n  - name: PROXY\n    type: select\n    proxies:\n'
         for nm in "${names[@]}"; do printf '      - "%s"\n' "$nm"; done
@@ -1551,7 +1621,16 @@ apply_config() {
     snell_enabled && { write_snell_main_config || return 1; }
     write_outputs || return 1
     vless_enabled && { svc_restart || return 1; }
-    snell_enabled && { snell_restart_unit "$SB_SNELL_SERVICE" || return 1; }
+    if snell_enabled; then
+        snell_restart_unit "$SB_SNELL_SERVICE" || return 1
+        # restart multi-user units so mode/dns/ipv6 changes take effect for all Snell nodes
+        local u svc
+        for u in /etc/systemd/system/"${SB_SNELL_SERVICE}"-*.service; do
+            [[ -f $u ]] || continue
+            svc=${u##*/}; svc=${svc%.service}
+            snell_restart_unit "$svc" || true
+        done
+    fi
 }
 
 commit_change() {

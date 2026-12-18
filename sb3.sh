@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.3.5"
+SB_VER="v2.3.6"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -366,18 +366,19 @@ vless_enabled() { [[ ${VLESS_INSTALLED:-1} == 1 ]]; }
 
 write_config() {
     local tmp="$SB_CONFIG.tmp"
-    local sid_json="\"${REALITY_SID:-}\""
-    local bindv6only=0 listen_v4="0.0.0.0" extra_inbound=""
-    # Dual-stack strategy (align with Snell behaviour):
-    # - bindv6only=0 (common default): listen "::" accepts IPv4-mapped + IPv6
-    # - bindv6only=1: "::" is IPv6-only → must also bind "0.0.0.0" or IPv4 Vless dies
-    # - no public IPv6: listen "0.0.0.0" only
+    # short_id: always allow empty + configured SID so clients with/without sid both work
+    local sid_json="\"\""
+    [[ -n ${REALITY_SID:-} ]] && sid_json="\"\", \"${REALITY_SID}\""
+    local extra_inbound=""
     mkdir -p "$SB_LOG"
-    [[ -r /proc/sys/net/ipv6/bindv6only ]] && bindv6only=$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)
+    # Always bind IPv4 on 0.0.0.0 (never rely on "::" alone — breaks IPv4 when bindv6only=1).
+    # When public IPv6 exists, also bind "::". If kernel has bindv6only=0, force =1 so the
+    # two sockets do not contend for the same port.
     if [[ -n ${IPV6:-} ]]; then
-        if [[ $bindv6only == 1 ]]; then
-            # IPv4 + IPv6 as two inbounds
-            extra_inbound=$(cat <<EOF
+        if [[ -w /proc/sys/net/ipv6/bindv6only ]]; then
+            echo 1 >/proc/sys/net/ipv6/bindv6only 2>/dev/null || true
+        fi
+        extra_inbound=$(cat <<EOF
 ,
     {
       "type": "vless", "tag": "vless-in-v6", "listen": "::", "listen_port": $VLESS_PORT,
@@ -393,18 +394,13 @@ write_config() {
     }
 EOF
 )
-            listen_v4="0.0.0.0"
-        else
-            # Single dual-stack socket
-            listen_v4="::"
-        fi
     fi
     cat >"$tmp" <<EOF
 {
   "log": { "level": "warn", "timestamp": true, "output": "$SB_LOG/access.log" },
   "inbounds": [
     {
-      "type": "vless", "tag": "vless-in", "listen": "$listen_v4", "listen_port": $VLESS_PORT,
+      "type": "vless", "tag": "vless-in", "listen": "0.0.0.0", "listen_port": $VLESS_PORT,
       "users": [{ "uuid": "$VLESS_UUID", "flow": "xtls-rprx-vision" }],
       "tls": {
         "enabled": true, "server_name": "$REALITY_SNI",
@@ -437,9 +433,10 @@ node_name() {
 
 vless_link() {
     local sid_param=""
+    # pbk must stay raw base64 — urlencoding (+ / = → %XX) breaks many clients (v2rayN/clash import)
     [[ -n ${REALITY_SID:-} ]] && sid_param="&sid=${REALITY_SID}"
     printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s%s&type=tcp#%s\n' \
-        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$sid_param" "$(urlencode "$2")"
+        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$REALITY_PBK" "$sid_param" "$(urlencode "$2")"
 }
 
 yaml_vless() {
@@ -614,11 +611,25 @@ EOF
 svc_restart() {
     if is_running; then unit_ctl restart "$SB_SERVICE"
     else unit_ctl start "$SB_SERVICE"; fi
-    if ! wait_running || ! wait_port tcp "$VLESS_PORT"; then
-        warn "sing-box 启动未就绪"
-        [[ -f $SB_LOG/access.log ]] && tail -n 20 "$SB_LOG/access.log"
-        return 1
+    if wait_running && wait_port tcp "$VLESS_PORT"; then
+        return 0
     fi
+    # Dual-stack bind may fail on some hosts — fall back to IPv4-only and retry once
+    if [[ -n ${IPV6:-} ]]; then
+        warn "双栈监听启动失败，回退为仅 IPv4 监听并重试..."
+        local tmp_ipv6=$IPV6
+        IPV6=""
+        write_config || { IPV6=$tmp_ipv6; return 1; }
+        IPV6=$tmp_ipv6
+        unit_ctl restart "$SB_SERVICE" || unit_ctl start "$SB_SERVICE"
+        if wait_running && wait_port tcp "$VLESS_PORT"; then
+            ok "已回退为 IPv4 监听，Vless 运行中"
+            return 0
+        fi
+    fi
+    warn "sing-box 启动未就绪"
+    [[ -f $SB_LOG/access.log ]] && tail -n 20 "$SB_LOG/access.log"
+    return 1
 }
 
 install_vless() {
@@ -1081,7 +1092,7 @@ load_meta() {
     : "${VLESS_PORT:=55201}" "${SNELL_PORT:=55301}" "${REALITY_SNI:=www.microsoft.com}"
     : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${REALITY_SID:=}" "${VLESS_INSTALLED:=1}"
     : "${SNELL_PSK:=}" "${SNELL_DNS:=}" "${SNELL_MODE:=default}"
-    : "${SNELL_DNS_IP_PREFERENCE:=default}" "${SNELL_IPV6_ENABLE:=false}" "${SNELL_INSTALLED:=0}"
+    : "${SNELL_DNS_IP_PREFERENCE:=default}" "${SNELL_IPV6_ENABLE:=true}" "${SNELL_INSTALLED:=0}"
     : "${IPV4:=}" "${IPV6:=}" "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
     : "${ARGO_NODE_PORT:=}" "${ARGO_NODE_UUID:=}" "${ARGO_NODE_PATH:=}"
     : "${ARGO_IP_VERSION:=4}" "${ARGO_QUICK_HOST:=}" "${ARGO_DOMAIN:=}"

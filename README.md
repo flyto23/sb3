@@ -53,6 +53,10 @@ sb3 --install   # 保留端口与凭据重装/修复
 - 云厂商安全组需手动放行对应 TCP/UDP 端口。
 - 卸载（`88`）仅清理 sb3 自身内容，不触碰旧版 `sb2` / `my-snell`。
 
+## 版本备注
+
+- **v2.3.2**：将默认 `sing-box` 内核回退版本（`SB_CORE_FALLBACK`）调整为 `v1.12.25`（`1.12.x` 维护补丁版），避免 `v1.14.9` 在部分容器 / overlay 环境下触发 `Segmentation fault`。
+
 ## License
 
 [GPL-3.0](LICENSE)

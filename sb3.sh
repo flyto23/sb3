@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.3.4"
+SB_VER="v2.3.5"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -365,25 +365,56 @@ valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 vless_enabled() { [[ ${VLESS_INSTALLED:-1} == 1 ]]; }
 
 write_config() {
-    local tmp="$SB_CONFIG.tmp" listen="0.0.0.0"
-    [[ -n $IPV6 ]] && listen="::"
+    local tmp="$SB_CONFIG.tmp"
+    local sid_json="\"${REALITY_SID:-}\""
+    local bindv6only=0 listen_v4="0.0.0.0" extra_inbound=""
+    # Dual-stack strategy (align with Snell behaviour):
+    # - bindv6only=0 (common default): listen "::" accepts IPv4-mapped + IPv6
+    # - bindv6only=1: "::" is IPv6-only → must also bind "0.0.0.0" or IPv4 Vless dies
+    # - no public IPv6: listen "0.0.0.0" only
     mkdir -p "$SB_LOG"
-    cat >"$tmp" <<EOF
-{
-  "log": { "level": "warn", "timestamp": true, "output": "$SB_LOG/access.log" },
-  "inbounds": [
+    [[ -r /proc/sys/net/ipv6/bindv6only ]] && bindv6only=$(cat /proc/sys/net/ipv6/bindv6only 2>/dev/null || echo 0)
+    if [[ -n ${IPV6:-} ]]; then
+        if [[ $bindv6only == 1 ]]; then
+            # IPv4 + IPv6 as two inbounds
+            extra_inbound=$(cat <<EOF
+,
     {
-      "type": "vless", "tag": "vless", "listen": "$listen", "listen_port": $VLESS_PORT,
+      "type": "vless", "tag": "vless-in-v6", "listen": "::", "listen_port": $VLESS_PORT,
       "users": [{ "uuid": "$VLESS_UUID", "flow": "xtls-rprx-vision" }],
       "tls": {
         "enabled": true, "server_name": "$REALITY_SNI",
         "reality": {
           "enabled": true,
           "handshake": { "server": "$REALITY_SNI", "server_port": 443 },
-          "private_key": "$REALITY_PVK", "short_id": ["${REALITY_SID:-}"]
+          "private_key": "$REALITY_PVK", "short_id": [$sid_json]
         }
       }
     }
+EOF
+)
+            listen_v4="0.0.0.0"
+        else
+            # Single dual-stack socket
+            listen_v4="::"
+        fi
+    fi
+    cat >"$tmp" <<EOF
+{
+  "log": { "level": "warn", "timestamp": true, "output": "$SB_LOG/access.log" },
+  "inbounds": [
+    {
+      "type": "vless", "tag": "vless-in", "listen": "$listen_v4", "listen_port": $VLESS_PORT,
+      "users": [{ "uuid": "$VLESS_UUID", "flow": "xtls-rprx-vision" }],
+      "tls": {
+        "enabled": true, "server_name": "$REALITY_SNI",
+        "reality": {
+          "enabled": true,
+          "handshake": { "server": "$REALITY_SNI", "server_port": 443 },
+          "private_key": "$REALITY_PVK", "short_id": [$sid_json]
+        }
+      }
+    }${extra_inbound}
   ],
   "outbounds": [{ "type": "direct", "tag": "direct" }]
 }
@@ -424,6 +455,7 @@ yaml_vless() {
     flow: xtls-rprx-vision
     servername: "$REALITY_SNI"
     client-fingerprint: chrome
+    packet-encoding: xudp
     reality-opts:
       public-key: "$REALITY_PBK"
       short-id: "${REALITY_SID:-}"
@@ -434,7 +466,7 @@ json_vless() {
     cat <<EOF
   {
     "type": "vless", "tag": "$1", "server": "$2", "server_port": $VLESS_PORT,
-    "uuid": "$VLESS_UUID", "flow": "xtls-rprx-vision",
+    "uuid": "$VLESS_UUID", "flow": "xtls-rprx-vision", "packet_encoding": "xudp",
     "tls": {
       "enabled": true, "server_name": "$REALITY_SNI",
       "utls": { "enabled": true, "fingerprint": "chrome" },

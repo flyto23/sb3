@@ -55,6 +55,7 @@ sb3 --install   # 保留端口与凭据重装/修复
 
 ## 版本备注
 
+- **v2.3.5**：修复 Vless 在存在 IPv6 时只监听 `::` 导致 IPv4 不通（`bindv6only=1` 环境）；按内核 `bindv6only` 自动选择单双栈监听；客户端补充 `packet-encoding: xudp`。
 - **v2.3.4**：统一各导出文件节点集合（Argo 节点同步写入 `clash.yaml` / `sing-box.json`，与 `links.txt` 一致）；`vless://` 节点名 URL 编码；`gen_short_id` 保证非空；修改 Snell 模式/DNS/IPv6 时同步所有多用户配置并重启对应服务，避免节点参数不一致。
 - **v2.3.3**：`valid_domain()` 拦截纯 IP 地址防止误填 `REALITY_SNI`；`close_port()` 同步保存 `ip6tables-save` 到 `/etc/iptables/rules.v6`；新增 `REALITY_SID`（8 位十六进制 `short_id`）并在 `config.json`、`vless://`、`clash.yaml`、`sing-box.json` 中统一透出。
 - **v2.3.2**：将默认 `sing-box` 内核回退版本（`SB_CORE_FALLBACK`）调整为 `v1.12.25`（`1.12.x` 维护补丁版），避免 `v1.14.9` 在部分容器 / overlay 环境下触发 `Segmentation fault`。

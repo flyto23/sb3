@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.3.7"
+SB_VER="v2.3.8"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -312,26 +312,10 @@ gen_reality() {
 
 gen_short_id() {
     local sid=""
-    if command -v openssl >/dev/null 2>&1; then
-        sid=$(openssl rand -hex 4 2>/dev/null || true)
-    fi
-    if [[ ! $sid =~ ^[0-9a-f]{8}$ ]]; then
-        sid=$(od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
-    fi
-    if [[ ! $sid =~ ^[0-9a-f]{8}$ ]]; then
-        # last-resort: 4 bytes from /dev/urandom via printf/hexdump-style
-        sid=$(head -c 4 /dev/urandom 2>/dev/null | od -An -tx1 | tr -d ' \n' || true)
-    fi
-    if [[ ! $sid =~ ^[0-9a-f]{8}$ ]]; then
-        # deterministic-enough fallback so SID is never empty (avoids mismatched empty short_id)
-        sid=$(printf '%08x' "$((RANDOM * RANDOM + $$ + $(date +%s)))" 2>/dev/null | head -c 8)
-    fi
+    command -v openssl >/dev/null 2>&1 && sid=$(openssl rand -hex 4 2>/dev/null || true)
+    [[ $sid =~ ^[0-9a-f]{8}$ ]] || sid=$(od -An -tx1 -N4 /dev/urandom 2>/dev/null | tr -d ' \n' || true)
+    [[ $sid =~ ^[0-9a-f]{8}$ ]] || sid=$(printf '%08x' "$((RANDOM * RANDOM + $$))" | head -c 8)
     printf '%s' "${sid:-00000000}"
-}
-
-valid_short_id() {
-    [[ -z $1 ]] && return 0
-    [[ $1 =~ ^([0-9a-fA-F]{2}){1,8}$ ]]
 }
 
 esc() {
@@ -519,7 +503,6 @@ argo_quick_running() {
     local pid; pid=$(cat "$ARGO_PID" 2>/dev/null)
     [[ $pid =~ ^[0-9]+$ ]] && kill -0 "$pid" 2>/dev/null
 }
-argo_running() { argo_fixed_running || argo_quick_running; }
 argo_node_running() { service_active "$SB_ARGO_NODE_SERVICE" || pgrep -f "$SB_CORE run -c $ARGO_NODE_CONFIG" >/dev/null 2>&1; }
 
 wait_running() {

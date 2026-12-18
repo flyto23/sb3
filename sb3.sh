@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.2.2"
+SB_VER="v2.2.3"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -4582,6 +4582,15 @@ main() {
         return
         ;;
     esac
+    local active_worker=""
+    active_worker=$(running_worker_pid) || active_worker=""
+    if [[ -n $active_worker ]]; then
+        warn "后台安装仍在运行（PID $active_worker），请等待完成后再进入菜单或修改配置"
+        echo "  实时进度: tail -f $SB_LOG/install-console.log"
+        echo "  查看状态: sb3 --doctor"
+        [[ -t 1 ]] && tail_follow_worker "$active_worker" "$SB_LOG/install-console.log"
+        return 0
+    fi
     if [[ ! -f $SB_META || ! -x $SB_CORE ]]; then
         do_install
         return

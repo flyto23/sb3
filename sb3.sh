@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.3"
+SB_VER="v2.5.4"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -67,6 +67,7 @@ VLESS_INSTALLED=1
 VLESS_UUID=""
 REALITY_PVK=""
 REALITY_PBK=""
+REALITY_SID=""
 SNELL_INSTALLED=0
 SNELL_PSK=""
 SNELL_DNS=""
@@ -303,7 +304,6 @@ download_file() {
             kill_retry=$((kill_retry + 1))
             warn "${label} 下载被系统终止，2 秒后重试（$kill_retry/$max_retries）..."
             sync 2>/dev/null || true
-            [[ -w /proc/sys/vm/drop_caches ]] && echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
             sleep 2
             continue
         fi
@@ -676,6 +676,15 @@ gen_reality() {
     [[ -n $REALITY_PVK && -n $REALITY_PBK ]] || err "解析 REALITY 密钥失败"
 }
 
+gen_reality_sid() {
+    local sid=""
+    if [[ -r /dev/urandom ]] && command -v od >/dev/null 2>&1; then
+        sid=$(od -An -N4 -tx1 /dev/urandom 2>/dev/null | tr -d ' \n')
+    fi
+    [[ $sid =~ ^[0-9a-fA-F]{8}$ ]] || sid=$(printf '%04x%04x' "$RANDOM" "$RANDOM")
+    REALITY_SID=$sid
+}
+
 esc() {
     local s="$1"
     s="${s//\\/\\\\}"; s="${s//\"/\\\"}"; s="${s//$'\n'/\\n}"; s="${s//$'\r'/\\r}"; s="${s//$'\t'/\\t}"
@@ -737,7 +746,7 @@ write_config() {
           "enabled": true,
           "handshake": { "server": "$REALITY_SNI", "server_port": 443 },
           "private_key": "$REALITY_PVK",
-          "short_id": [""]
+          "short_id": ["$REALITY_SID"]
         }
       }
     }
@@ -765,8 +774,8 @@ node_name() {
 }
 
 vless_link() {
-    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&type=tcp#%s\n' \
-        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$2"
+    printf 'vless://%s@%s:%s?encryption=none&flow=xtls-rprx-vision&security=reality&sni=%s&fp=chrome&pbk=%s&sid=%s&type=tcp#%s\n' \
+        "$VLESS_UUID" "$1" "$VLESS_PORT" "$REALITY_SNI" "$(urlencode "$REALITY_PBK")" "$REALITY_SID" "$2"
 }
 
 yaml_vless() {
@@ -784,7 +793,7 @@ yaml_vless() {
     client-fingerprint: chrome
     reality-opts:
       public-key: "$REALITY_PBK"
-      short-id: ""
+      short-id: "$REALITY_SID"
 EOF
 }
 
@@ -801,7 +810,7 @@ json_vless() {
       "enabled": true,
       "server_name": "$REALITY_SNI",
       "utls": { "enabled": true, "fingerprint": "chrome" },
-      "reality": { "enabled": true, "public_key": "$REALITY_PBK", "short_id": "" }
+      "reality": { "enabled": true, "public_key": "$REALITY_PBK", "short_id": "$REALITY_SID" }
     }
   }
 EOF
@@ -1134,7 +1143,7 @@ remove_vless() {
     vless_enabled || { warn "Vless 未安装"; pause; return; }
     confirm "删除 Vless 配置？" || return
     remove_vless_files
-    VLESS_INSTALLED=0 VLESS_UUID="" REALITY_PVK="" REALITY_PBK=""
+    VLESS_INSTALLED=0 VLESS_UUID="" REALITY_PVK="" REALITY_PBK="" REALITY_SID=""
     save_meta; write_outputs; ok "Vless 已删除"; pause
 }
 
@@ -1597,6 +1606,7 @@ save_meta() {
             printf 'REALITY_SNI=%q\n' "$REALITY_SNI"
             printf 'REALITY_PVK=%q\n' "$REALITY_PVK"
             printf 'REALITY_PBK=%q\n' "$REALITY_PBK"
+            printf 'REALITY_SID=%q\n' "$REALITY_SID"
             printf 'VLESS_INSTALLED=%q\n' "$VLESS_INSTALLED"
             printf 'SNELL_PORT=%q\n' "$SNELL_PORT"
             printf 'SNELL_PSK=%q\n' "$SNELL_PSK"
@@ -1626,7 +1636,7 @@ load_meta() {
     # shellcheck disable=SC1090
     . "$SB_META"
     : "${VLESS_PORT:=55201}" "${SNELL_PORT:=55301}" "${REALITY_SNI:=www.microsoft.com}"
-    : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${VLESS_INSTALLED:=1}"
+    : "${VLESS_UUID:=}" "${REALITY_PVK:=}" "${REALITY_PBK:=}" "${REALITY_SID:=}" "${VLESS_INSTALLED:=1}"
     : "${SNELL_PSK:=}" "${SNELL_DNS:=}" "${SNELL_MODE:=default}"
     : "${SNELL_DNS_IP_PREFERENCE:=default}" "${SNELL_IPV6_ENABLE:=true}" "${SNELL_INSTALLED:=0}"
     : "${IPV4:=}" "${IPV6:=}" "${V4_COUNTRY:=}" "${V6_COUNTRY:=}"
@@ -2683,22 +2693,48 @@ tail_follow_worker() {
     return 0
 }
 
+install_lock_acquire() {
+    local lock="$SB_LOG/.install.lock" owner=""
+    mkdir -p "$SB_LOG" 2>/dev/null || return 1
+    if mkdir "$lock" 2>/dev/null; then
+        printf '%s\n' "$$" >"$lock/owner" 2>/dev/null || true
+        return 0
+    fi
+    owner=$(cat "$lock/owner" 2>/dev/null) || owner=""
+    if [[ $owner =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then
+        return 1
+    fi
+    rm -rf "$lock" 2>/dev/null || true
+    mkdir "$lock" 2>/dev/null || return 1
+    printf '%s\n' "$$" >"$lock/owner" 2>/dev/null || true
+    return 0
+}
+
+install_lock_release() {
+    rm -rf "$SB_LOG/.install.lock" 2>/dev/null || true
+}
+
 launch_detached_install() {
     local script_path="$SB_DIR/sb3.sh" console_log="$SB_LOG/install-console.log" worker_pid old_pid=""
     [[ -f $script_path ]] || { warn "后台安装需要脚本副本: $script_path"; return 1; }
+    if ! install_lock_acquire; then
+        warn "另一个后台安装启动流程正在进行，请稍后重试"
+        return 0
+    fi
     old_pid=$(running_worker_pid) || old_pid=""
     if [[ -n $old_pid ]]; then
+        install_lock_release
         trap - INT HUP TERM
         warn "已有后台安装进程在运行（PID $old_pid），不会重复启动"
         [[ -t 1 ]] && tail_follow_worker "$old_pid" "$console_log"
         return 0
     fi
-    : >"$console_log" || { warn "无法写入后台安装日志: $console_log"; return 1; }
+    : >"$console_log" || { install_lock_release; warn "无法写入后台安装日志: $console_log"; return 1; }
     rm -f "$SB_LOG/install.exit" "$SB_LOG/install-worker.pid"
     if command -v setsid >/dev/null 2>&1; then
-        SB_WORKER=1 SB_FORCE_PROGRESS=1 setsid nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
+        SB_WORKER=1 SB_FORCE_PROGRESS=1 TMPDIR="${SB_TMP_BASE:-/tmp}" setsid nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
     else
-        SB_WORKER=1 SB_FORCE_PROGRESS=1 nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
+        SB_WORKER=1 SB_FORCE_PROGRESS=1 TMPDIR="${SB_TMP_BASE:-/tmp}" nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
     fi
     worker_pid=$!
     printf '%s\n' "$worker_pid" >"$SB_LOG/install-worker.pid"
@@ -2718,6 +2754,7 @@ launch_detached_install() {
     elif [[ ! -f $SB_LOG/install.exit ]]; then
         warn "后台安装启动较慢或失败，可查看: $console_log"
     fi
+    install_lock_release
     info "安装已转入后台（PID $worker_pid），控制台断开不会中断；日志: $console_log"
     if [[ -t 1 ]]; then
         tail_follow_worker "$worker_pid" "$console_log"
@@ -2788,6 +2825,7 @@ do_install() {
     if vless_enabled; then
         [[ -n $VLESS_UUID ]] || VLESS_UUID=$(gen_uuid)
         [[ -z $REALITY_PVK || -z $REALITY_PBK ]] && gen_reality
+        [[ -n $REALITY_SID ]] || gen_reality_sid
     fi
     if [[ ${SNELL_INSTALLED:-0} != 3 ]]; then
         [[ -n $SNELL_PSK ]] || SNELL_PSK=$(gen_psk)
@@ -2968,17 +3006,18 @@ regenerate() {
     refresh_ips || true
     [[ -z $IPV4 && -z $IPV6 ]] && { warn "无法获取公网 IP"; pause; return; }
     snell_enabled && { snell_check_ipv6 || true; }
-    local old_uuid=$VLESS_UUID old_pvk=$REALITY_PVK old_pbk=$REALITY_PBK old_psk=$SNELL_PSK
+    local old_uuid=$VLESS_UUID old_pvk=$REALITY_PVK old_pbk=$REALITY_PBK old_sid=$REALITY_SID old_psk=$SNELL_PSK
     if vless_enabled; then
         VLESS_UUID=$(gen_uuid)
         [[ -n $VLESS_UUID ]] || { warn "生成 UUID 失败"; pause; return; }
         gen_reality
+        gen_reality_sid
     fi
     snell_enabled && SNELL_PSK=$(gen_psk)
     if save_meta && apply_config; then
         ok "已重新生成"; show_result
     else
-        VLESS_UUID=$old_uuid REALITY_PVK=$old_pvk REALITY_PBK=$old_pbk
+        VLESS_UUID=$old_uuid REALITY_PVK=$old_pvk REALITY_PBK=$old_pbk REALITY_SID=$old_sid
         SNELL_PSK=$old_psk
         restore_after_failed_commit
         warn "应用失败，已回滚"
@@ -2992,12 +3031,12 @@ add_vless() {
     VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" tcp vless)
     REALITY_SNI=$(ask_domain "Vless SNI" "${REALITY_SNI:-www.microsoft.com}")
     [[ -x $SB_CORE ]] || install_core
-    VLESS_UUID=$(gen_uuid); gen_reality; VLESS_INSTALLED=1; save_meta
+    VLESS_UUID=$(gen_uuid); gen_reality; gen_reality_sid; VLESS_INSTALLED=1; save_meta
     if install_vless; then
         save_meta; write_outputs; ok "Vless 添加完成"; show_result
     else
         remove_vless_files
-        VLESS_INSTALLED=0 VLESS_UUID="" REALITY_PVK="" REALITY_PBK=""
+        VLESS_INSTALLED=0 VLESS_UUID="" REALITY_PVK="" REALITY_PBK="" REALITY_SID=""
         save_meta; write_outputs; warn "Vless 添加失败"
     fi
     pause
@@ -3391,6 +3430,7 @@ delete_all() {
     rm -f /run/"${SB_SERVICE}.pid" /run/"${SB_SNELL_SERVICE}.pid" /run/"${SB_SNELL_SERVICE}"-*.pid \
         /run/"${SB_ARGO_SERVICE}.pid" /run/"${SB_ARGO_NODE_SERVICE}.pid"
     argo_remove_owned_credentials
+    [[ -n ${SB_DIR:-} && $SB_DIR == /* && $SB_DIR != / ]] || err "SB_DIR 异常，已中止卸载: ${SB_DIR:-}"
     rm -rf "$SB_DIR" /var/log/sb3
     rm -rf "${SB_TMP_BASE:-${TMPDIR:-/tmp}}"/sb3.* 2>/dev/null || true
     remove_old_shortcuts

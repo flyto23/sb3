@@ -75,6 +75,7 @@ sb3 --update-core    # 更新到最新稳定版（也可 sb3 --update-core v1.14
 - 支持 Debian / Ubuntu（Vless、Snell、Argo 全功能）；其他 systemd / OpenRC 系统仅 Vless / Argo。
 - 客户端使用 Snell v6 需 sing-box ≥ 1.14.0 或支持 `version: 6` 的 mihomo，且 `mode` 与服务端一致。
 - 当已安装的 sing-box 核心低于 1.14.0 时，该版本不支持 Snell 出站，生成的 `sing-box.json` 只包含 Vless 节点；`links.txt` / `clash.yaml` / `surge.conf` 中的 Snell 节点仍正常生成。
+- Vless REALITY 的 `short_id` 会在安装 / 重装 / 重新生成配置时自动生成 8 位十六进制值，并写入 `meta.conf`、`config.json` 及各客户端输出；升级后旧链接需要重新导入。
 - 无可用 IPv6 时自动跳过 IPv6 节点创建；Snell 可独立开关 IPv4 / IPv6 监听。
 - 选择 `88. 删除脚本` 可清理 sb3 的程序、配置、服务、自己添加的防火墙规则与脚本自身；不会删除不属于 sb3 的 Cloudflare 配置。
 

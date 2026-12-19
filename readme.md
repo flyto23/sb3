@@ -78,6 +78,15 @@ sb3 --update-core    # 更新 sing-box 核心（校验后替换，失败回滚�
 - 无可用 IPv6 时自动跳过 IPv6 节点创建；Snell 可独立开关 IPv4 / IPv6 监听。
 - 选择 `88. 删除脚本` 可清理 sb3 的程序、配置、服务、自己添加的防火墙规则与脚本自身；不会删除不属于 sb3 的 Cloudflare 配置。
 
+## 弱网 / NAT / 低内存机器
+
+- 参数收集完成后，安装会自动转入独立后台会话（`setsid`/`nohup`），SSH 或 NAT 网页控制台断开不会中断安装；重新连接后运行 `sb3` 会自动跟随当前后台安装日志。
+- 日志：实时控制台日志 `/etc/sb3/log/install-console.log`，阶段日志 `/etc/sb3/log/install.log`，可 `tail -f` 查看。
+- 下载 sing-box / Snell 时优先 IPv4 + HTTP/1.1，带进度显示和低速超时；安装包缓存在 `/etc/sb3/.cache`，中断后重跑同一命令会断点续传。下载超时可用 `SB_DOWNLOAD_TIMEOUT`（默认 900 秒）和 `SB_SNELL_DOWNLOAD_TIMEOUT`（默认 600 秒）调整。
+- 内存小于 512MB 时，会按内存的 1/4 为 Go 版 sing-box 写入 `GOMEMLIMIT` 软上限（24–128MiB），降低 OOM 概率。
+- 想在前台安装（不转后台）用 `SB_FOREGROUND=1 bash sb3.sh --install`；强制转后台可用 `SB_FORCE_DETACH=1`。
+- NAT 机检测到的是出口公网 IP；如果服务商的端口映射外部端口与脚本中配置的端口不同，需要自行把外部端口映射到脚本端口，并在客户端使用对应的入口地址和外部端口。
+
 ## 故障排查
 
 ```bash

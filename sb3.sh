@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.2"
+SB_VER="v2.5.3"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -269,7 +269,8 @@ fetch_script() {
 # 带硬超时、低速保护、进度显示、失败保留断点的下载；重跑同一命令即可续传
 download_file() {
     local url=$1 out=$2 label=$3 max_time=${4:-${SB_DOWNLOAD_TIMEOUT:-900}}
-    local rc attempt_fresh=0 tty_progress=0 kill_retry=0
+    local rc attempt_fresh=0 tty_progress=0 kill_retry=0 max_retries=${SB_DOWNLOAD_RETRIES:-10}
+    [[ $max_retries =~ ^[0-9]+$ ]] || max_retries=10
     local -a resume_args=()
     local -a net_args=(-4)
     local -a progress_args=(--no-progress-meter)
@@ -298,9 +299,9 @@ download_file() {
         rc=$?
         ((rc == 0)) && return 0
         # 137/143 = 被 SIGKILL/SIGTERM 终止（常见于小内存机 OOM，或控制台断开发送信号）；稍等后断点续传重试
-        if ((rc == 137 || rc == 143)) && ((kill_retry < 2)); then
+        if ((rc == 137 || rc == 143)) && ((kill_retry < max_retries)); then
             kill_retry=$((kill_retry + 1))
-            warn "${label} 下载被系统终止，2 秒后重试（$kill_retry/2）..."
+            warn "${label} 下载被系统终止，2 秒后重试（$kill_retry/$max_retries）..."
             sync 2>/dev/null || true
             [[ -w /proc/sys/vm/drop_caches ]] && echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
             sleep 2

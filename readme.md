@@ -26,7 +26,7 @@ sb3                  # 进入主菜单
 sb3 --version        # 查看脚本版本
 sb3 --install        # 保留端口与凭据，修复/重装
 sb3 --check-core     # 检查 sing-box 核心是否有更新
-sb3 --update-core    # 更新 sing-box 核心（校验后替换，失败回滚）
+sb3 --update-core    # 更新到最新稳定版（也可 sb3 --update-core v1.14.10）
 ```
 
 ## 主菜单
@@ -53,7 +53,7 @@ sb3 --update-core    # 更新 sing-box 核心（校验后替换，失败回滚�
 ## 更新说明
 
 - **更新 sb3 脚本**：菜单 `1`，只更新管理脚本本身。
-- **更新 sing-box 核心**：菜单 `8` 或 `sb3 --update-core`。核心默认安装 `SB_CORE_FALLBACK` 指定版本；`--check-core` 查询官方最新 release。更新时会先在临时目录校验二进制可运行、并通过现有配置的 `sing-box check`，通过后才替换；相关服务重启失败会回滚旧核心。
+- **更新 sing-box 核心**：菜单 `8` 进入子菜单（`1` 指定版本 / `2` 最新稳定版），或 `sb3 --update-core [版本]`。核心默认安装 `SB_CORE_FALLBACK` 指定版本；`--check-core` 查询官方最新 release。更新时会先在临时目录校验二进制可运行、并通过现有配置的 `sing-box check`，通过后才替换；相关服务重启失败会回滚旧核心。
 - **Snell 核心**：在安装/重装 Snell 时从 Surge 官方 release notes 解析 v6 版本并做运行校验后安装，没有单独命令。
 - **cloudflared**：首次使用 Argo 时下载到 `/etc/sb3/bin/cloudflared`。
 

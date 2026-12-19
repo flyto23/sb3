@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.1"
+SB_VER="v2.5.2"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -269,7 +269,7 @@ fetch_script() {
 # 带硬超时、低速保护、进度显示、失败保留断点的下载；重跑同一命令即可续传
 download_file() {
     local url=$1 out=$2 label=$3 max_time=${4:-${SB_DOWNLOAD_TIMEOUT:-900}}
-    local rc attempt_fresh=0 tty_progress=0
+    local rc attempt_fresh=0 tty_progress=0 kill_retry=0
     local -a resume_args=()
     local -a net_args=(-4)
     local -a progress_args=(--no-progress-meter)
@@ -297,6 +297,15 @@ download_file() {
         fi
         rc=$?
         ((rc == 0)) && return 0
+        # 137/143 = 被 SIGKILL/SIGTERM 终止（常见于小内存机 OOM，或控制台断开发送信号）；稍等后断点续传重试
+        if ((rc == 137 || rc == 143)) && ((kill_retry < 2)); then
+            kill_retry=$((kill_retry + 1))
+            warn "${label} 下载被系统终止，2 秒后重试（$kill_retry/2）..."
+            sync 2>/dev/null || true
+            [[ -w /proc/sys/vm/drop_caches ]] && echo 3 >/proc/sys/vm/drop_caches 2>/dev/null || true
+            sleep 2
+            continue
+        fi
         # 6/7 通常是 IPv4 不可达；自动回退到系统默认网络（含纯 IPv6 环境）
         if ((rc == 6 || rc == 7)) && ((${#net_args[@]} > 0)); then
             warn "IPv4 下载连接失败，改走系统默认网络重试..."
@@ -397,17 +406,28 @@ check_core_update() {
     fi
 }
 
+normalize_core_version() {
+    local v=${1//[[:space:]]/}
+    [[ $v == v* ]] || v="v$v"
+    [[ $v =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z]+)*$ ]] || return 1
+    printf '%s' "$v"
+}
+
 update_core() {
-    local cur latest backup="" failed=0
+    local cur target=${1:-} backup="" failed=0
     cur=$(core_ver)
-    latest=$(core_latest_version) || { warn "检查 sing-box 更新失败"; return 1; }
-    if [[ "v$cur" == "$latest" ]]; then ok "sing-box 已是最新版本"; return 0; fi
-    confirm "更新 sing-box：$cur -> $latest，并重启相关服务？" || return 0
+    if [[ -z $target ]]; then
+        target=$(core_latest_version) || { warn "检查 sing-box 更新失败"; return 1; }
+    else
+        target=$(normalize_core_version "$target") || { warn "版本号格式无效: $1"; return 1; }
+    fi
+    if [[ "v$cur" == "$target" ]]; then ok "sing-box 已是 $target"; return 0; fi
+    confirm "更新 sing-box：$cur -> $target，并重启相关服务？" || return 0
     if [[ -x $SB_CORE ]]; then
         backup="$SB_CORE.bak.$$"
         cp -a "$SB_CORE" "$backup" 2>/dev/null || { warn "无法备份当前核心，已取消升级"; return 1; }
     fi
-    if ! core_install_version "$latest"; then
+    if ! core_install_version "$target"; then
         [[ -n $backup ]] && rm -f "$backup"
         warn "sing-box 更新失败，保留当前版本"
         return 1
@@ -426,7 +446,35 @@ update_core() {
     fi
     [[ -n $backup ]] && rm -f "$backup"
     SB_CORE_VER=$(core_ver)
-    ok "sing-box 已更新: $cur -> $latest"
+    ok "sing-box 已更新: $cur -> $target"
+}
+
+core_update_menu() {
+    local c v
+    while :; do
+        clear_screen
+        section_header "更新 sing-box 核心"
+        info "当前内核: ${SB_CORE_VER:-$(core_ver)}"
+        printf '\n'
+        printf '  %s[1]%s 指定版本\n' "$C_GREEN" "$C_END"
+        printf '  %s[2]%s 最新稳定版\n' "$C_GREEN" "$C_END"
+        printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
+        read -rp "请选择: " c
+        case $c in
+        1)
+            read -rp "输入 sing-box 版本（如 v1.14.10）: " v
+            [[ -n $v ]] || continue
+            update_core "$v" || true
+            pause
+            ;;
+        2)
+            update_core || true
+            pause
+            ;;
+        0 | "") return ;;
+        *) warn "无效选项"; pause ;;
+        esac
+    done
 }
 
 install_self() {
@@ -2656,6 +2704,19 @@ launch_detached_install() {
     disown "$worker_pid" 2>/dev/null || true
     # 已交接给独立会话，前台不再响应 HUP 去误报“安装被中断”
     trap - INT HUP TERM
+    # setsid 在调用方是进程组长时会 fork，$! 可能只是中间进程；等待 worker 自己写入真实 PID
+    local i real_pid=""
+    for ((i = 0; i < 100; i++)); do
+        real_pid=$(running_worker_pid) || real_pid=""
+        [[ -n $real_pid ]] && break
+        [[ -f $SB_LOG/install.exit ]] && break
+        sleep 0.1
+    done
+    if [[ -n $real_pid ]]; then
+        worker_pid=$real_pid
+    elif [[ ! -f $SB_LOG/install.exit ]]; then
+        warn "后台安装启动较慢或失败，可查看: $console_log"
+    fi
     info "安装已转入后台（PID $worker_pid），控制台断开不会中断；日志: $console_log"
     if [[ -t 1 ]]; then
         tail_follow_worker "$worker_pid" "$console_log"
@@ -3390,8 +3451,7 @@ menu() {
         printf '  %s[1]%s 更新脚本        %s[5]%s 重新生成配置\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '  %s[2]%s 配置信息        %s[6]%s Argo 管理\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '  %s[3]%s 修改配置        %s[7]%s Snell 多用户\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
-        printf '  %s[4]%s 增删配置\n' "$C_GREEN" "$C_END"
-        printf '  %s[8]%s 更新 sing-box 核心\n' "$C_GREEN" "$C_END"
+        printf '  %s[4]%s 增删配置        %s[8]%s 更新 sing-box 核心\n' "$C_GREEN" "$C_END" "$C_GREEN" "$C_END"
         printf '%s------------------------------------------------%s\n' "$C_GREY" "$C_END"
         printf '  %s[88]%s 删除脚本      %s[0]%s 退出脚本\n\n' "$C_RED" "$C_END" "$C_GREEN" "$C_END"
         read -rp "请选择: " c
@@ -3403,7 +3463,7 @@ menu() {
         5) regenerate ;;
         6) argo_menu ;;
         7) snell_multi_user_menu ;;
-        8) update_core; pause ;;
+        8) core_update_menu ;;
         88) delete_all ;;
         0 | "") echo "已退出"; return ;;
         esac
@@ -3424,6 +3484,7 @@ main() {
     install | --install) do_install; return $? ;;
     install-worker | --install-worker)
         SB_WORKER=1
+        printf '%s\n' "$$" >"$SB_LOG/install-worker.pid" 2>/dev/null || true
         trap 'rc=$?; printf "%s\n" "$rc" >"$SB_LOG/install.exit" 2>/dev/null || true; sb_cleanup_tmp; exit "$rc"' EXIT
         do_install
         return
@@ -3435,7 +3496,7 @@ main() {
         detect_init
         [[ -f $SB_META ]] || err "尚未安装 sb3"
         load_meta
-        update_core
+        update_core "${2:-}"
         return $?
         ;;
     esac

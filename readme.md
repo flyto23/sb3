@@ -82,6 +82,7 @@ sb3 --update-core    # 更新 sing-box 核心（校验后替换，失败回滚�
 
 - 参数收集完成后，安装会自动转入独立后台会话（`setsid`/`nohup`），SSH 或 NAT 网页控制台断开不会中断安装；重新连接后运行 `sb3` 会自动跟随当前后台安装日志。
 - 日志：实时控制台日志 `/etc/sb3/log/install-console.log`，阶段日志 `/etc/sb3/log/install.log`，可 `tail -f` 查看。
+- 安装阶段细节只写日志，终端保留下载进度；安装完成后直接显示分享链接和文件位置。
 - 下载 sing-box / Snell 时优先 IPv4 + HTTP/1.1，带进度显示和低速超时；安装包缓存在 `/etc/sb3/.cache`，中断后重跑同一命令会断点续传。下载超时可用 `SB_DOWNLOAD_TIMEOUT`（默认 900 秒）和 `SB_SNELL_DOWNLOAD_TIMEOUT`（默认 600 秒）调整。
 - 内存小于 512MB 时，会按内存的 1/4 为 Go 版 sing-box 写入 `GOMEMLIMIT` 软上限（24–128MiB），降低 OOM 概率。
 - 想在前台安装（不转后台）用 `SB_FOREGROUND=1 bash sb3.sh --install`；强制转后台可用 `SB_FORCE_DETACH=1`。

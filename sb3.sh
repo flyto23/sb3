@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.0"
+SB_VER="v2.5.1"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -101,13 +101,12 @@ info() { echo -e "${C_CYAN}$*${C_END}"; }
 ok() { echo -e "${C_GREEN}$*${C_END}"; }
 warn() { echo -e "${C_YELLOW}$*${C_END}"; }
 
-# 阶段提示同时写入安装日志；被 OOM/断网终止后可据此定位
+# 阶段提示只写入安装日志（不在终端刷屏）；被 OOM/断网终止后可据此定位
 mark() {
     local msg="$*"
     if [[ -d $SB_LOG ]]; then
         printf '%s %s\n' "$(date '+%F %T')" "$msg" >>"$SB_INSTALL_LOG" 2>/dev/null || true
     fi
-    [[ ${SB_QUIET:-0} == 1 ]] || info "$msg"
 }
 
 sb_cleanup_tmp() {
@@ -2623,7 +2622,7 @@ tail_follow_worker() {
     if [[ -f $SB_LOG/install.exit ]]; then
         rc=$(cat "$SB_LOG/install.exit" 2>/dev/null) || rc="?"
         if [[ $rc == 0 ]]; then
-            ok "后台安装完成，输入 sb3 进入主菜单"
+            show_result
         else
             warn "后台安装失败（退出码 $rc），请查看 $SB_LOG/install-console.log 与 $SB_INSTALL_LOG"
         fi
@@ -2642,7 +2641,6 @@ launch_detached_install() {
     if [[ -n $old_pid ]]; then
         trap - INT HUP TERM
         warn "已有后台安装进程在运行（PID $old_pid），不会重复启动"
-        echo "  实时进度: tail -f $console_log"
         [[ -t 1 ]] && tail_follow_worker "$old_pid" "$console_log"
         return 0
     fi
@@ -2658,11 +2656,7 @@ launch_detached_install() {
     disown "$worker_pid" 2>/dev/null || true
     # 已交接给独立会话，前台不再响应 HUP 去误报“安装被中断”
     trap - INT HUP TERM
-    ok "参数已保存，安装已转入独立后台会话（PID $worker_pid），控制台断开不会中断"
-    echo "  实时进度: tail -f $console_log"
-    echo "  阶段日志: tail -f $SB_INSTALL_LOG"
-    echo "  重新连接后运行 sb3 可继续查看安装进度"
-    echo "  调试时想留在前台: SB_FOREGROUND=1 bash sb3.sh --install"
+    info "安装已转入后台（PID $worker_pid），控制台断开不会中断；日志: $console_log"
     if [[ -t 1 ]]; then
         tail_follow_worker "$worker_pid" "$console_log"
     fi
@@ -2743,13 +2737,11 @@ do_install() {
     save_meta || err "保存配置失败"
     if vless_enabled; then
         mark "正在创建 Vless 服务..."
-        install_vless && ok "Vless 安装完成" || err "Vless 安装失败"
+        install_vless || err "Vless 安装失败"
     fi
     if [[ ${SNELL_INSTALLED:-0} != 3 ]]; then
         mark "正在创建 Snell 服务..."
-        if install_snell; then
-            ok "Snell 安装完成"
-        else
+        if ! install_snell; then
             warn "Snell 安装失败，可稍后执行 sb3 --install 重试"
             snell_supported && snell_failed=1
         fi
@@ -2760,8 +2752,10 @@ do_install() {
     remove_old_shortcuts
     mark "安装流程结束"
     trap - INT HUP TERM
-    ((snell_failed)) && warn "sb3 安装未完全完成：Snell 启动失败" || ok "sb3 安装完成"
-    show_result
+    ((snell_failed)) && warn "sb3 安装未完全完成：Snell 启动失败"
+    if [[ ${SB_WORKER:-0} != 1 ]]; then
+        show_result
+    fi
     return "$snell_failed"
 }
 

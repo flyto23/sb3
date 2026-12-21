@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.5"
+SB_VER="v2.5.6"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -70,6 +70,7 @@ SB_SURGE="$SB_DIR/surge.conf"
 SB_LOG="$SB_DIR/log"
 SB_INSTALL_LOG="$SB_LOG/install.log"
 SB_CACHE_DIR="$SB_DIR/.cache"
+SB_SCRIPT_BAK="$SB_DIR/sb3.sh.bak"
 SB_BIN="/usr/local/bin/sb3"
 SB_SERVICE="sb3"
 SB_SNELL_SERVICE="sb3-snell"
@@ -145,6 +146,27 @@ mark() {
     if [[ -d $SB_LOG ]]; then
         printf '%s %s\n' "$(date '+%F %T')" "$msg" >>"$SB_INSTALL_LOG" 2>/dev/null || true
     fi
+}
+
+# install.log 超过上限时截断为最近 500 行，防止多次安装无限增长
+trim_install_log() {
+    local f=$SB_INSTALL_LOG max=${SB_INSTALL_LOG_MAX:-524288} size=""
+    [[ -f $f ]] || return 0
+    size=$(wc -c <"$f" 2>/dev/null | tr -d '[:space:]') || size=""
+    [[ $size =~ ^[0-9]+$ ]] || return 0
+    (( size > max )) || return 0
+    local tmp
+    tmp=$(new_secure_tmp "$f") || return 0
+    if ! tail -n 500 "$f" >"$tmp" 2>/dev/null; then rm -f "$tmp"; return 0; fi
+    mv -f "$tmp" "$f" || rm -f "$tmp"
+}
+
+ensure_sensitive_permissions() {
+    local f
+    for f in "$SB_META" "$SB_CONFIG" "$SB_LINKS" "$SB_CLASH" "$SB_CLIENT" "$SB_SURGE" "$ARGO_LINKS" "$ARGO_NODE_CONFIG"; do
+        [[ -f $f ]] || continue
+        chmod 600 "$f" 2>/dev/null || true
+    done
 }
 
 sb_cleanup_tmp() {
@@ -255,26 +277,93 @@ detect_arch() {
     esac
 }
 
+# 按 /proc/self/cgroup 定位本进程 cgroup（cgroup namespace 下仍可用）；测试可覆盖路径
+cgroup_mem_limit_bytes() {
+    local root=${SB_CGROUP_ROOT:-/sys/fs/cgroup}
+    local pcg=${SB_PROC_CGROUP:-/proc/self/cgroup}
+    local line path dir val min=""
+    if [[ -r $pcg ]]; then
+        while IFS= read -r line; do
+            [[ $line == 0::* ]] || continue
+            path=${line#0::}
+            dir="${root}${path%/}"
+            [[ -d $dir ]] || dir=$root
+            while :; do
+                if [[ -r "$dir/memory.max" ]]; then
+                    val=$(cat "$dir/memory.max" 2>/dev/null) || val=""
+                    if [[ $val =~ ^[0-9]+$ ]]; then
+                        if [[ -z $min ]] || ((val < min)); then min=$val; fi
+                    fi
+                fi
+                [[ $dir == "$root" ]] && break
+                [[ $dir == / ]] && break
+                dir=${dir%/*}
+                [[ -n $dir ]] || break
+            done
+            break
+        done <"$pcg"
+    fi
+    if [[ -n $min ]]; then printf '%s' "$min"; return 0; fi
+    if [[ -r "$root/memory.max" ]]; then
+        val=$(cat "$root/memory.max" 2>/dev/null) || val=""
+        if [[ $val =~ ^[0-9]+$ ]]; then printf '%s' "$val"; return 0; fi
+    fi
+    if [[ -r $pcg ]]; then
+        while IFS=: read -r _ ctrls path; do
+            case ",$ctrls," in
+            *,memory,*) ;;
+            *) continue ;;
+            esac
+            dir="${root}/memory${path%/}"
+            [[ -r "$dir/memory.limit_in_bytes" ]] || dir="${root}/memory"
+            if [[ -r "$dir/memory.limit_in_bytes" ]]; then
+                val=$(cat "$dir/memory.limit_in_bytes" 2>/dev/null) || val=""
+                if [[ $val =~ ^[0-9]+$ ]] && (( ${#val} <= 12 )); then
+                    printf '%s' "$val"; return 0
+                fi
+            fi
+        done <"$pcg"
+    fi
+    if [[ -r "$root/memory/memory.limit_in_bytes" ]]; then
+        val=$(cat "$root/memory/memory.limit_in_bytes" 2>/dev/null) || val=""
+        if [[ $val =~ ^[0-9]+$ ]] && (( ${#val} <= 12 )); then printf '%s' "$val"; return 0; fi
+    fi
+    return 1
+}
+
+cgroup_mem_current_bytes() {
+    local root=${SB_CGROUP_ROOT:-/sys/fs/cgroup}
+    local pcg=${SB_PROC_CGROUP:-/proc/self/cgroup}
+    local line path dir
+    if [[ -r $pcg ]]; then
+        while IFS= read -r line; do
+            [[ $line == 0::* ]] || continue
+            path=${line#0::}
+            dir="${root}${path%/}"
+            [[ -r "$dir/memory.current" ]] && { cat "$dir/memory.current" 2>/dev/null; return 0; }
+            break
+        done <"$pcg"
+    fi
+    if [[ -r "$root/memory.current" ]]; then cat "$root/memory.current" 2>/dev/null; return 0; fi
+    return 1
+}
+
 # 小于 512MB 内存的机器给 Go 版 sing-box 设置软内存上限，降低被 OOM 终止的概率
 # 优先读取 cgroup 限额（容器里更准确），无限制时回退 /proc/meminfo
 detect_memory_profile() {
-    local meminfo="${1:-}" kb="" limit="" limit_bytes="" total_mb=0
+    local meminfo="${1:-}" kb="" limit="" limit_bytes="" current_bytes="" total_mb=0
     SB_GOMEMLIMIT=""
     SB_MEM_TOTAL_MB=0
+    SB_MEM_CURRENT_MB=""
     if [[ -z $meminfo ]]; then
-        if [[ -r /sys/fs/cgroup/memory.max ]]; then
-            limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) || limit=""
-            [[ $limit =~ ^[0-9]+$ ]] && limit_bytes=$limit
-        fi
-        if [[ -z $limit_bytes && -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
-            limit=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null) || limit=""
-            if [[ $limit =~ ^[0-9]+$ ]] && (( ${#limit} <= 12 )); then
-                limit_bytes=$limit
-            fi
+        limit_bytes=$(cgroup_mem_limit_bytes 2>/dev/null) || limit_bytes=""
+        current_bytes=$(cgroup_mem_current_bytes 2>/dev/null) || current_bytes=""
+        if [[ $current_bytes =~ ^[0-9]+$ ]]; then
+            SB_MEM_CURRENT_MB=$((current_bytes / 1024 / 1024))
         fi
         [[ -z $limit_bytes ]] && meminfo=/proc/meminfo
     fi
-    if [[ -n $limit_bytes ]]; then
+    if [[ $limit_bytes =~ ^[0-9]+$ ]]; then
         total_mb=$((limit_bytes / 1024 / 1024))
     else
         [[ -r $meminfo ]] || return 0
@@ -470,14 +559,19 @@ core_latest_version() {
     printf '%s' "$tag"
 }
 
+parse_asset_digest() {
+    local asset=$1
+    sed 's/},[[:space:]]*{/}\n{/g' |
+        grep -F "\"name\":\"$asset\"" |
+        sed -n 's/.*"digest":"sha256:\([0-9a-fA-F]\{64\}\)".*/\1/p' | head -n 1 |
+        grep -E '^[0-9a-fA-F]{64}$'
+}
+
 core_asset_digest() {
     local ver=$1 asset=$2 json=""
     json=$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'User-Agent: sb3-script' \
         "https://api.github.com/repos/SagerNet/sing-box/releases/tags/${ver}" 2>/dev/null) || return 1
-    printf '%s' "$json" | sed 's/},[[:space:]]*{/}\n{/g' |
-        grep -F "\"name\":\"$asset\"" |
-        sed -n 's/.*"digest":"sha256:\([0-9a-fA-F]\{64\}\)".*/\1/p' | head -n 1 |
-        grep -E '^[0-9a-fA-F]{64}$'
+    printf '%s' "$json" | parse_asset_digest "$asset"
 }
 
 verify_sha256_file() {
@@ -1197,11 +1291,25 @@ update_script() {
     bash -n "$tmp" 2>/dev/null || { rm -f "$tmp"; warn "新脚本语法校验失败，已取消更新"; return 1; }
     cmp -s "$tmp" "$SB_DIR/sb3.sh" && { rm -f "$tmp"; ok "当前已是最新版本"; return 0; }
     chmod 755 "$tmp"
+    cp -p "$SB_DIR/sb3.sh" "$SB_SCRIPT_BAK" || { rm -f "$tmp"; warn "备份当前脚本失败，已取消更新"; return 1; }
     mv -f "$tmp" "$SB_DIR/sb3.sh"
     rm -f "$SB_BIN"
     ln -sf "$SB_DIR/sb3.sh" "$SB_BIN"
     remove_old_shortcuts
     ok "脚本已更新，重新输入 sb3 生效"
+}
+
+rollback_script() {
+    [[ -f $SB_SCRIPT_BAK ]] || { warn "没有可回退的脚本备份: $SB_SCRIPT_BAK"; return 1; }
+    bash -n "$SB_SCRIPT_BAK" 2>/dev/null || { warn "旧脚本备份语法校验失败，已取消回退"; return 1; }
+    if ! cp -p "$SB_SCRIPT_BAK" "$SB_DIR/sb3.sh"; then
+        warn "脚本回退失败"; return 1
+    fi
+    chmod 755 "$SB_DIR/sb3.sh" 2>/dev/null || true
+    rm -f "$SB_BIN"
+    ln -sf "$SB_DIR/sb3.sh" "$SB_BIN" 2>/dev/null || true
+    remove_old_shortcuts
+    ok "已回退到备份脚本，重新输入 sb3 生效"
 }
 
 change_uuid() {
@@ -2468,12 +2576,20 @@ fw_iptables_close() {
     [[ $changed == true ]] && fw_iptables_save
 }
 
+nft_conf_matches_last() {
+    local last=$1 current=${2:-/etc/nftables.conf}
+    [[ -f $last ]] && cmp -s "$current" "$last"
+}
+
 fw_nft_save() {
     command -v nft >/dev/null 2>&1 && [[ -f /etc/nftables.conf ]] || return 0
     if [[ -d $SB_DIR && ! -e $SB_DIR/.fw_nftables.conf.bak ]]; then
         (umask 077; cp -p /etc/nftables.conf "$SB_DIR/.fw_nftables.conf.bak") 2>/dev/null || true
     fi
     fw_atomic_save /etc/nftables.conf nft list ruleset || return 0
+    if [[ -d $SB_DIR ]]; then
+        (umask 077; cp -p /etc/nftables.conf "$SB_DIR/.fw_nftables.last") 2>/dev/null || true
+    fi
     if command -v systemctl >/dev/null 2>&1 && ! systemctl is-enabled --quiet nftables >/dev/null 2>&1; then
         systemctl enable nftables >/dev/null 2>&1 && [[ -d $SB_DIR ]] && : >"$SB_DIR/.fw_nftables_enabled"
     fi
@@ -2940,6 +3056,7 @@ do_install() {
     chmod 755 "$SB_DIR/bin" 2>/dev/null || true
     chmod 700 "$SB_LOG" 2>/dev/null || true
     install_self
+    trim_install_log
 
     if [[ ${SB_WORKER:-0} != 1 ]]; then
         local existing_worker=""
@@ -3167,6 +3284,99 @@ show_info() {
     [[ -f $SB_LINKS ]] || write_outputs
     show_result
     [[ -s $ARGO_LINKS ]] && show_argo_result
+}
+
+doctor() {
+    local f mode
+    echo "========== sb3 doctor =========="
+    echo "sb3: $SB_VER"
+    if [[ -r /etc/os-release ]]; then
+        # shellcheck disable=SC1091
+        (. /etc/os-release; printf 'OS: %s\n' "${PRETTY_NAME:-unknown}")
+    fi
+    printf 'Kernel: %s\n' "$(uname -r 2>/dev/null || echo '?')"
+    printf 'Arch: %s\n' "$(uname -m 2>/dev/null || echo '?')"
+    if command -v systemctl >/dev/null 2>&1; then echo "Init: systemd"
+    elif command -v rc-service >/dev/null 2>&1; then echo "Init: openrc"
+    else echo "Init: unknown"; fi
+    echo "SB_DIR: $SB_DIR"
+    mode=$(stat -c %a -- "$SB_DIR" 2>/dev/null) || mode="?"
+    echo "SB_DIR 权限: $mode"
+    echo
+    echo "--- 敏感文件权限 ---"
+    for f in "$SB_META" "$SB_CONFIG" "$SB_LINKS" "$SB_CLASH" "$SB_CLIENT" "$SB_SURGE" "$ARGO_LINKS" "$ARGO_NODE_CONFIG"; do
+        if [[ ! -e $f ]]; then printf '  --   %s (不存在)\n' "$f"; continue; fi
+        mode=$(stat -c %a -- "$f" 2>/dev/null) || mode="?"
+        if [[ $mode == 600 ]]; then
+            printf '  OK   %s (%s)\n' "$f" "$mode"
+        else
+            printf '  WARN %s (%s，期望 600)\n' "$f" "${mode:-?}"
+        fi
+    done
+
+    echo
+    echo "--- 内存 ---"
+    detect_memory_profile
+    if ((SB_MEM_TOTAL_MB > 0)); then echo "检测内存: ${SB_MEM_TOTAL_MB}MiB"; else echo "检测内存: 未知"; fi
+    [[ -n ${SB_MEM_CURRENT_MB:-} ]] && echo "cgroup 当前使用: ${SB_MEM_CURRENT_MB}MiB"
+    [[ -n $SB_GOMEMLIMIT ]] && echo "GOMEMLIMIT: $SB_GOMEMLIMIT" || echo "GOMEMLIMIT: 未设置"
+
+    echo
+    echo "--- 依赖命令 ---"
+    for f in curl tar unzip ss netstat python3 jq sha256sum flock openssl; do
+        if command -v "$f" >/dev/null 2>&1; then echo "  OK   $f"; else echo "  --   $f"; fi
+    done
+
+    echo
+    echo "--- 服务状态 ---"
+    if [[ ! -f $SB_META ]]; then
+        echo "  尚未安装（缺少 $SB_META）"
+    else
+        printf '  Vless: %s\n' "$(vless_state)"
+        printf '  Snell: %s\n' "$(snell_state)"
+        printf '  Argo: %s / 节点: %s\n' "$(argo_state)" "$(argo_node_state)"
+        printf '  sing-box: %s\n' "${SB_CORE_VER:-$(core_ver)}"
+        if port_check_available; then
+            if port_listening tcp "$VLESS_PORT"; then echo "  端口 $VLESS_PORT/tcp: 监听中"; else echo "  端口 $VLESS_PORT/tcp: 未监听"; fi
+            if snell_enabled; then
+                if port_listening tcp "$SNELL_PORT"; then echo "  端口 $SNELL_PORT/tcp: 监听中"; else echo "  端口 $SNELL_PORT/tcp: 未监听"; fi
+                if port_listening udp "$SNELL_PORT"; then echo "  端口 $SNELL_PORT/udp: 监听中"; else echo "  端口 $SNELL_PORT/udp: 未监听"; fi
+            fi
+        else
+            echo "  端口监听状态: 缺少 ss/netstat，无法确认"
+        fi
+    fi
+
+    echo
+    echo "--- 防火墙 ---"
+    if command -v ufw >/dev/null 2>&1 && ufw status 2>/dev/null | grep -qi 'Status: active'; then echo "  ufw: active"; fi
+    if command -v firewall-cmd >/dev/null 2>&1 && firewall-cmd --state >/dev/null 2>&1; then echo "  firewalld: active"; fi
+    command -v iptables >/dev/null 2>&1 && echo "  iptables: 可用"
+    command -v nft >/dev/null 2>&1 && echo "  nft: 可用"
+
+    echo
+    echo "--- 配置 ---"
+    if [[ -x $SB_CORE && -f $SB_CONFIG ]]; then
+        if "$SB_CORE" check -c "$SB_CONFIG" >/dev/null 2>&1; then echo "  sing-box check: OK"; else echo "  sing-box check: 失败"; fi
+    else
+        echo "  sing-box check: 跳过（未安装核心或配置）"
+    fi
+
+    echo
+    echo "--- 安装状态 ---"
+    local active=""
+    active=$(running_worker_pid) || active=""
+    [[ -n $active ]] && echo "  后台安装运行中: PID $active"
+    if [[ -f $SB_LOG/install.exit ]]; then
+        echo "  上次安装退出码: $(cat "$SB_LOG/install.exit" 2>/dev/null)"
+    else
+        echo "  上次安装退出码: 无记录"
+    fi
+    if [[ -f $SB_INSTALL_LOG ]]; then
+        echo "  install.log 最近 5 行:"
+        tail -n 5 "$SB_INSTALL_LOG" | sed 's/^/    /'
+    fi
+    echo "=============================="
 }
 
 regenerate() {
@@ -3544,6 +3754,7 @@ delete_all() {
     local i p left=() port svc snell_ports=()
     local fw_dir_created=0 fw_v4_created=0 fw_v6_created=0 fw_nft_enabled=0 fw_nft_backup=0
     local snell_user_created=0 snell_group_created=0 prev_unit_batch=${SB_UNIT_BATCH:-0}
+    local keep_nft="/root/sb3-nftables.conf.bak"
     echo -e "${C_RED}${C_BOLD}警告: 将删除 sb3 脚本、Vless/Snell/Argo 的程序、服务、配置、日志、"
     echo -e "防火墙放行、cloudflared 登录文件、snell 系统用户以及脚本自身，且不可恢复。${C_END}"
     confirm "确认删除?" || { echo "已取消"; return; }
@@ -3604,10 +3815,19 @@ delete_all() {
         /run/"${SB_ARGO_SERVICE}.pid" /run/"${SB_ARGO_NODE_SERVICE}.pid"
     argo_remove_owned_credentials
     if ((fw_nft_backup)); then
-        if cp -p "$SB_DIR/.fw_nftables.conf.bak" /etc/nftables.conf 2>/dev/null; then
-            info "已恢复原 /etc/nftables.conf"
+        if nft_conf_matches_last "$SB_DIR/.fw_nftables.last"; then
+            if cp -p "$SB_DIR/.fw_nftables.conf.bak" /etc/nftables.conf 2>/dev/null; then
+                info "已恢复原 /etc/nftables.conf"
+            else
+                left+=("nftables.conf 备份恢复失败: $SB_DIR/.fw_nftables.conf.bak")
+            fi
         else
-            left+=("nftables.conf 备份恢复失败: $SB_DIR/.fw_nftables.conf.bak")
+            [[ -e $keep_nft ]] && keep_nft="/root/sb3-nftables.conf.bak.$(date +%s)"
+            if cp -p "$SB_DIR/.fw_nftables.conf.bak" "$keep_nft" 2>/dev/null; then
+                warn "检测到 /etc/nftables.conf 在安装后被修改过，未自动恢复；原备份已保留: $keep_nft"
+            else
+                left+=("nftables.conf 备份未自动恢复（当前文件被修改过）: $SB_DIR/.fw_nftables.conf.bak")
+            fi
         fi
     fi
     validate_sb_dir || err "SB_DIR 校验失败，已中止卸载: ${SB_DIR:-}"
@@ -3721,6 +3941,18 @@ main() {
         do_install
         return
         ;;
+    --doctor)
+        [[ -f $SB_META ]] && load_meta
+        if command -v systemctl >/dev/null 2>&1; then INIT=systemd
+        elif command -v rc-service >/dev/null 2>&1; then INIT=openrc
+        fi
+        doctor
+        return 0
+        ;;
+    --rollback-script)
+        with_write_lock rollback_script
+        return $?
+        ;;
     --check-core) check_core_update; return $? ;;
     --update-core)
         detect_pm
@@ -3748,10 +3980,11 @@ main() {
     detect_arch
     detect_init
     load_meta
-    install_self
-    repair_snell_if_needed
+    with_write_lock ensure_sensitive_permissions
+    with_write_lock install_self
+    with_write_lock repair_snell_if_needed
     SB_CORE_VER=$(core_ver)
-    maybe_refresh_geo
+    with_write_lock maybe_refresh_geo
     menu
 }
 

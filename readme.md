@@ -7,7 +7,7 @@
 - root 权限与交互终端。
 - Debian / Ubuntu：Vless、Snell、Argo 全功能（Snell 仅支持 systemd）。
 - 其他 systemd / OpenRC 系统：仅 Vless / Argo。
-- 架构：Vless / Argo 支持 amd64、arm64、armv7；Snell v6 支持 amd64、i386、aarch64。
+- 架构：Vless / Argo 支持 amd64、arm64、armv7；Snell v6 支持 amd64、aarch64。
 - 依赖：curl、tar、unzip（安装 Snell 时）、ss 或 netstat（端口就绪检测）。
 
 ## 安装
@@ -53,7 +53,7 @@ sb3 --update-core    # 更新到最新稳定版（也可 sb3 --update-core v1.14
 ## 更新说明
 
 - **更新 sb3 脚本**：菜单 `1`，只更新管理脚本本身。
-- **更新 sing-box 核心**：菜单 `8` 进入子菜单（`1` 指定版本 / `2` 最新稳定版），或 `sb3 --update-core [版本]`。核心默认安装 `SB_CORE_FALLBACK` 指定版本；`--check-core` 查询官方最新 release。更新时会先在临时目录校验二进制可运行、并通过现有配置的 `sing-box check`，通过后才替换；相关服务重启失败会回滚旧核心。
+- **更新 sing-box 核心**：菜单 `8` 进入子菜单（`1` 指定版本 / `2` 最新稳定版），或 `sb3 --update-core [版本]`。核心默认安装 `SB_CORE_FALLBACK` 指定版本；`--check-core` 查询官方最新 release。下载后会使用 GitHub release API 提供的 SHA256 摘要校验安装包（需 `sha256sum` 或 `openssl`）；随后在临时目录校验二进制可运行、并通过现有配置的 `sing-box check`，通过后才替换；相关服务重启失败会回滚旧核心。
 - **Snell 核心**：在安装/重装 Snell 时从 Surge 官方 release notes 解析 v6 版本并做运行校验后安装，没有单独命令。
 - **cloudflared**：首次使用 Argo 时下载到 `/etc/sb3/bin/cloudflared`。
 
@@ -67,7 +67,7 @@ sb3 --update-core    # 更新到最新稳定版（也可 sb3 --update-core v1.14
 
 - 按优先级尝试 ufw、firewalld、iptables、nftables 自动放行端口。
 - iptables / nft 添加的规则带 `sb3-<port>-<proto>` 注释标记，卸载时只删除带该标记的规则；ufw / firewalld 的自有规则记录在 `/etc/sb3/.fw_owned`。
-- iptables 持久化通过临时文件原子写入 `/etc/iptables/rules.v4|v6`；nft 仅在系统已有 `/etc/nftables.conf` 时保存。
+- iptables 持久化通过临时文件原子写入 `/etc/iptables/rules.v4|v6`；nft 仅在系统已有 `/etc/nftables.conf` 时保存，首次改写前会把原文件备份到 `/etc/sb3/.fw_nftables.conf.bak`，卸载时恢复。
 - 若系统未检测到上述防火墙工具，脚本不会修改防火墙，请自行放行端口。
 
 ## 说明
@@ -84,8 +84,8 @@ sb3 --update-core    # 更新到最新稳定版（也可 sb3 --update-core v1.14
 - 参数收集完成后，安装会自动转入独立后台会话（`setsid`/`nohup`），SSH 或 NAT 网页控制台断开不会中断安装；重新连接后运行 `sb3` 会自动跟随当前后台安装日志。
 - 日志：实时控制台日志 `/etc/sb3/log/install-console.log`，阶段日志 `/etc/sb3/log/install.log`，可 `tail -f` 查看。
 - 安装阶段细节只写日志，终端保留下载进度；安装完成后直接显示分享链接和文件位置。
-- 下载 sing-box / Snell 时优先 IPv4 + HTTP/1.1，带进度显示和低速超时；安装包缓存在 `/etc/sb3/.cache`，中断后重跑同一命令会断点续传。下载进程被系统 SIGKILL/SIGTERM 终止时会自动续传重试，默认 10 次（`SB_DOWNLOAD_RETRIES` 可调）。下载超时可用 `SB_DOWNLOAD_TIMEOUT`（默认 900 秒）和 `SB_SNELL_DOWNLOAD_TIMEOUT`（默认 600 秒）调整。
-- 内存小于 512MB 时，会按内存的 1/4 为 Go 版 sing-box 写入 `GOMEMLIMIT` 软上限（24–128MiB），降低 OOM 概率。
+- 下载 sing-box / Snell 时优先 IPv4 + HTTP/1.1，带进度显示和低速超时；安装包缓存在 `/etc/sb3/.cache`，中断后重跑同一命令会断点续传。下载进程被系统 SIGKILL/SIGTERM 终止时会自动续传重试，默认 10 次（`SB_DOWNLOAD_RETRIES` 可调）。安装成功后默认清理缓存，可用 `SB_KEEP_CACHE=1` 保留。下载超时可用 `SB_DOWNLOAD_TIMEOUT`（默认 900 秒）和 `SB_SNELL_DOWNLOAD_TIMEOUT`（默认 600 秒）调整。
+- 内存小于 512MB 时，会按内存的 1/4 为 Go 版 sing-box 写入 `GOMEMLIMIT` 软上限（24–128MiB），降低 OOM 概率；内存大小优先取 cgroup 的 `memory.max` / `memory.limit_in_bytes`，无限制时再读 `/proc/meminfo`。
 - 想在前台安装（不转后台）用 `SB_FOREGROUND=1 bash sb3.sh --install`；强制转后台可用 `SB_FORCE_DETACH=1`。
 - NAT 机检测到的是出口公网 IP；如果服务商的端口映射外部端口与脚本中配置的端口不同，需要自行把外部端口映射到脚本端口，并在客户端使用对应的入口地址和外部端口。
 
@@ -100,7 +100,21 @@ ss -lntup
 sb3 --version
 ```
 
-小内存机器（尤其 `/tmp` 为 tmpfs 的容器）若在更新/安装 sing-box 时被系统 SIGKILL（`Killed`），通常是 OOM。可先用 `dmesg -T | tail -30` 确认，再用 `SB_SKIP_CHECK=1 bash sb3.sh --install` 跳过配置校验后重试。
+- **安装失败**：查看 `/etc/sb3/log/install-console.log` 与 `/etc/sb3/log/install.log`；重新运行 `sb3` / `sb3 --install` 会继续未完成下载。
+- **Vless 无法连接**：确认 `systemctl status sb3` 正在运行；重新导入最新分享链接（REALITY short_id 必须与服务端一致），并检查 SNI、端口和防火墙。
+- **Snell 无法连接**：确认 `systemctl status sb3-snell`；客户端须支持 Snell v6 且 `mode` 与服务端一致。
+- **IPv6 节点无法连接**：确认机器有可用的全局 IPv6 并已放行防火墙；脚本仅在外部探测成功后生成 IPv6 节点。
+- **Argo 异常**：`systemctl status sb3-argo sb3-argo-node`，`journalctl -u sb3-argo -n 50 --no-pager`；固定隧道需有效的 Cloudflare 登录与域名配置。
+- **更新核心失败**：脚本保留旧核心并自动回滚；可先 `sb3 --check-core` 检查网络 / API 是否正常。
+- **卸载残留**：`88` 完成后会列出仍存在的文件，按提示手动处理。
+
+小内存机器（尤其 `/tmp` 为 tmpfs 的容器）若在更新/安装 sing-box 时被系统 SIGKILL（`Killed`），通常是 OOM。可先用 `dmesg -T | tail -30` 确认（容器内可能无权限）；脚本会自动断点续传重试，也可用 `SB_SKIP_CHECK=1 bash sb3.sh --install` 跳过配置校验后重试。
+
+## 安全说明
+
+- `meta.conf`、`config.json`、`links.txt`、`clash.yaml`、`sing-box.json`、`surge.conf`、`argo-links.txt` 含 UUID / PSK / 密钥，权限为 600；不要公开分享或提交到公开仓库。
+- 写配置时使用 `umask 077` 的临时文件并原子替换；同一时间只允许一个写操作，避免并发修改互相覆盖。
+- 核心升级失败会回滚旧二进制；nft 防火墙改动前会备份原 `/etc/nftables.conf`，卸载时恢复。
 
 ## License
 

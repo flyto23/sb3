@@ -3,26 +3,63 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.4"
+SB_VER="v2.5.5"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
 SB_CORE_FALLBACK="v1.14.10"
 
+normalize_sb_dir() {
+    local d=$1 r=""
+    if command -v realpath >/dev/null 2>&1; then
+        r=$(realpath -m -- "$d" 2>/dev/null) || r=""
+        if [[ -n $r ]]; then
+            r=$(printf '%s' "$r" | tr -s '/')
+            r=${r%/}
+            [[ -n $r ]] || r=/
+            printf '%s' "$r"; return 0
+        fi
+    fi
+    [[ $d == /* ]] || return 1
+    local -a segs=() sb_dir_parts=()
+    local IFS=/ seg
+    read -r -a segs <<<"$d"
+    for seg in "${segs[@]}"; do
+        case $seg in
+        "" | .) continue ;;
+        ..)
+            ((${#sb_dir_parts[@]} > 0)) && sb_dir_parts=("${sb_dir_parts[@]:0:${#sb_dir_parts[@]}-1}")
+            ;;
+        *) sb_dir_parts+=("$seg") ;;
+        esac
+    done
+    local path=""
+    for seg in "${sb_dir_parts[@]}"; do path+="/$seg"; done
+    [[ -n $path ]] || path="/"
+    printf '%s' "$path"
+}
+
+validate_sb_dir() {
+    local raw=${SB_DIR:-} d
+    if [[ -z $raw ]]; then printf '%s\n' "错误: SB_DIR 不能为空" >&2; return 1; fi
+    case $raw in
+    *[[:space:]]*) printf '%s\n' "错误: SB_DIR 不能包含空白字符: $raw" >&2; return 1 ;;
+    esac
+    case $raw in
+    /*) ;;
+    *) printf '%s\n' "错误: SB_DIR 必须是绝对路径: $raw" >&2; return 1 ;;
+    esac
+    d=$(normalize_sb_dir "$raw") || { printf '%s\n' "错误: 无法规范化 SB_DIR: $raw" >&2; return 1; }
+    case $d in
+    "" | / | /etc | /usr | /bin | /sbin | /lib | /lib64 | /var | /root | /home | /tmp | /boot | /dev | /proc | /sys | /run | /opt)
+        printf '%s\n' "错误: SB_DIR 不能设置为系统目录: $d" >&2; return 1 ;;
+    esac
+    SB_DIR=$d
+    return 0
+}
+
 SB_DIR="${SB_DIR:-/etc/sb3}"
-case $SB_DIR in
-*[[:space:]]*) printf '%s\n' "错误: SB_DIR 不能包含空白字符: $SB_DIR" >&2; exit 1 ;;
-esac
-SB_DIR=${SB_DIR%/}
-case $SB_DIR in
-/*) ;;
-*) printf '%s\n' "错误: SB_DIR 必须是绝对路径: $SB_DIR" >&2; exit 1 ;;
-esac
-case $SB_DIR in
-"" | / | /etc | /usr | /bin | /sbin | /lib | /lib64 | /var | /root | /home | /tmp | /boot | /dev | /proc | /sys | /run | /opt)
-    printf '%s\n' "错误: SB_DIR 不能设置为系统目录: $SB_DIR" >&2; exit 1 ;;
-*/../* | */.. | */./* | */.) printf '%s\n' "错误: SB_DIR 不能包含 . 或 .. 路径段: $SB_DIR" >&2; exit 1 ;;
-esac
+validate_sb_dir || exit 1
 SB_CORE="$SB_DIR/bin/sing-box"
 SB_CONFIG="$SB_DIR/config.json"
 SB_META="$SB_DIR/meta.conf"
@@ -219,16 +256,35 @@ detect_arch() {
 }
 
 # 小于 512MB 内存的机器给 Go 版 sing-box 设置软内存上限，降低被 OOM 终止的概率
+# 优先读取 cgroup 限额（容器里更准确），无限制时回退 /proc/meminfo
 detect_memory_profile() {
-    local meminfo="${1:-/proc/meminfo}" kb="" limit
+    local meminfo="${1:-}" kb="" limit="" limit_bytes="" total_mb=0
     SB_GOMEMLIMIT=""
     SB_MEM_TOTAL_MB=0
-    [[ -r $meminfo ]] || return 0
-    kb=$(awk '/^MemTotal:/{print $2; exit}' "$meminfo" 2>/dev/null) || kb=""
-    [[ $kb =~ ^[0-9]+$ ]] || return 0
-    SB_MEM_TOTAL_MB=$((kb / 1024))
-    if ((SB_MEM_TOTAL_MB > 0 && SB_MEM_TOTAL_MB < 512)); then
-        limit=$((SB_MEM_TOTAL_MB / 4))
+    if [[ -z $meminfo ]]; then
+        if [[ -r /sys/fs/cgroup/memory.max ]]; then
+            limit=$(cat /sys/fs/cgroup/memory.max 2>/dev/null) || limit=""
+            [[ $limit =~ ^[0-9]+$ ]] && limit_bytes=$limit
+        fi
+        if [[ -z $limit_bytes && -r /sys/fs/cgroup/memory/memory.limit_in_bytes ]]; then
+            limit=$(cat /sys/fs/cgroup/memory/memory.limit_in_bytes 2>/dev/null) || limit=""
+            if [[ $limit =~ ^[0-9]+$ ]] && (( ${#limit} <= 12 )); then
+                limit_bytes=$limit
+            fi
+        fi
+        [[ -z $limit_bytes ]] && meminfo=/proc/meminfo
+    fi
+    if [[ -n $limit_bytes ]]; then
+        total_mb=$((limit_bytes / 1024 / 1024))
+    else
+        [[ -r $meminfo ]] || return 0
+        kb=$(awk '/^MemTotal:/{print $2; exit}' "$meminfo" 2>/dev/null) || kb=""
+        [[ $kb =~ ^[0-9]+$ ]] || return 0
+        total_mb=$((kb / 1024))
+    fi
+    SB_MEM_TOTAL_MB=$total_mb
+    if ((total_mb > 0 && total_mb < 512)); then
+        limit=$((total_mb / 4))
         ((limit < 24)) && limit=24
         ((limit > 128)) && limit=128
         SB_GOMEMLIMIT="${limit}MiB"
@@ -247,6 +303,7 @@ detect_init() {
 }
 
 # ---------------------------------------------------------------- 下载 / 安装
+# 小文件/短文本统一用 http_get；大文件（sing-box/Snell 安装包）统一走 download_file 续传
 http_get() {
     local url=$1 out=${2:-}
     if [[ $out ]]; then
@@ -325,7 +382,7 @@ download_file() {
 }
 
 core_install_version() {
-    local ver=$1 tmp url libc="" newbin staged cache need_download=1
+    local ver=$1 tmp url libc="" newbin staged cache need_download=1 digest=""
     [[ $PM == apk ]] && libc="-musl"
     url="https://github.com/SagerNet/sing-box/releases/download/${ver}/sing-box-${ver#v}-linux-${ARCH}${libc}.tar.gz"
     cache="$SB_CACHE_DIR/sing-box-${ver#v}-linux-${ARCH}${libc}.tar.gz"
@@ -337,6 +394,21 @@ core_install_version() {
     if ((need_download)) && ! download_file "$url" "$cache" "sing-box ${ver} (${ARCH}${libc})" "${SB_DOWNLOAD_TIMEOUT:-900}"; then
         warn "sing-box 下载失败；未完成文件已保留，重新运行脚本会尝试断点续传"
         return 1
+    fi
+    if command -v sha256sum >/dev/null 2>&1 || command -v openssl >/dev/null 2>&1; then
+        digest=$(core_asset_digest "$ver" "${url##*/}" 2>/dev/null) || digest=""
+        if [[ -n $digest ]]; then
+            if ! verify_sha256_file "$cache" "$digest"; then
+                rm -f "$cache"
+                warn "sing-box 安装包 SHA256 校验失败，已删除缓存文件"
+                return 1
+            fi
+            mark "sing-box 安装包 SHA256 校验通过"
+        else
+            warn "未能获取 sing-box 官方 SHA256，跳过校验"
+        fi
+    else
+        warn "缺少 sha256sum/openssl，跳过 sing-box SHA256 校验"
     fi
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || { warn "mktemp 失败"; return 1; }
     if ! tar -xzf "$cache" -C "$tmp" --strip-components=1; then
@@ -362,8 +434,12 @@ core_install_version() {
     if ! mv -f "$staged" "$SB_CORE"; then
         rm -f "$staged"; warn "替换 sing-box 失败"; return 1
     fi
-    rm -f "$cache"
-    rmdir "$SB_CACHE_DIR" 2>/dev/null || true
+    if [[ ${SB_KEEP_CACHE:-0} == 1 ]]; then
+        mark "已保留 sing-box 安装包缓存: $cache"
+    else
+        rm -f "$cache"
+        rmdir "$SB_CACHE_DIR" 2>/dev/null || true
+    fi
     "$SB_CORE" version >/dev/null 2>&1
 }
 
@@ -392,6 +468,30 @@ core_latest_version() {
         sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)
     [[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z]+)*$ ]] || return 1
     printf '%s' "$tag"
+}
+
+core_asset_digest() {
+    local ver=$1 asset=$2 json=""
+    json=$(curl -fsSL --connect-timeout 10 --max-time 20 -H 'User-Agent: sb3-script' \
+        "https://api.github.com/repos/SagerNet/sing-box/releases/tags/${ver}" 2>/dev/null) || return 1
+    printf '%s' "$json" | sed 's/},[[:space:]]*{/}\n{/g' |
+        grep -F "\"name\":\"$asset\"" |
+        sed -n 's/.*"digest":"sha256:\([0-9a-fA-F]\{64\}\)".*/\1/p' | head -n 1 |
+        grep -E '^[0-9a-fA-F]{64}$'
+}
+
+verify_sha256_file() {
+    local file=$1 want=${2,,} actual=""
+    if command -v sha256sum >/dev/null 2>&1; then
+        actual=$(sha256sum "$file" 2>/dev/null) || return 1
+        actual=${actual%% *}
+    elif command -v openssl >/dev/null 2>&1; then
+        actual=$(openssl dgst -sha256 "$file" 2>/dev/null) || return 1
+        actual=${actual##* }
+    else
+        return 2
+    fi
+    [[ -n $actual && ${actual,,} == "$want" ]]
 }
 
 check_core_update() {
@@ -465,11 +565,11 @@ core_update_menu() {
         1)
             read -rp "输入 sing-box 版本（如 v1.14.10）: " v
             [[ -n $v ]] || continue
-            update_core "$v" || true
+            with_write_lock update_core "$v" || true
             pause
             ;;
         2)
-            update_core || true
+            with_write_lock update_core || true
             pause
             ;;
         0 | "") return ;;
@@ -720,9 +820,10 @@ valid_uuid() { [[ $1 =~ ^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F
 vless_enabled() { [[ ${VLESS_INSTALLED:-1} == 1 ]]; }
 
 write_config() {
-    local tmp="$SB_CONFIG.tmp" listen="0.0.0.0"
+    local tmp listen="0.0.0.0"
     [[ -n $IPV6 ]] && listen="::"
     mkdir -p "$SB_LOG"
+    tmp=$(new_secure_tmp "$SB_CONFIG") || { warn "mktemp 失败"; return 1; }
     cat >"$tmp" <<EOF
 {
   "log": {
@@ -1031,20 +1132,30 @@ write_openrc_unit() {
     chmod +x "/etc/init.d/${name}"
 }
 
+install_systemd_unit() {
+    local name=$1
+    write_systemd_unit "$@" || return 1
+    systemctl daemon-reload >/dev/null 2>&1 || return 1
+    unit_ctl enable "$name"
+}
+
+install_openrc_unit() {
+    local name=$1
+    write_openrc_unit "$@" || return 1
+    unit_ctl enable "$name"
+}
+
 install_vless_service() {
     case $INIT in
     systemd)
-        write_systemd_unit "$SB_SERVICE" "sb3 (sing-box)" \
+        install_systemd_unit "$SB_SERVICE" "sb3 (sing-box)" \
             "$SB_CORE run -c $SB_CONFIG" \
             "network-online.target nss-lookup.target" "network-online.target" 3 \
             $'LimitNOFILE=1048576\nNoNewPrivileges=true\nPrivateTmp=true' || return 1
-        systemctl daemon-reload
-        unit_ctl enable "$SB_SERVICE"
         ;;
     openrc)
-        write_openrc_unit "$SB_SERVICE" "sb3 (sing-box)" \
-            "$SB_CORE" "run -c $SB_CONFIG" "$SB_LOG/access.log" "$SB_LOG/error.log"
-        unit_ctl enable "$SB_SERVICE"
+        install_openrc_unit "$SB_SERVICE" "sb3 (sing-box)" \
+            "$SB_CORE" "run -c $SB_CONFIG" "$SB_LOG/access.log" "$SB_LOG/error.log" || return 1
         ;;
     esac
 }
@@ -1122,9 +1233,9 @@ modify_vless() {
         printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
         read -rp "请选择: " c
         case $c in
-        1) change_port VLESS_PORT tcp ;;
-        2) change_uuid ;;
-        3) change_vless_sni ;;
+        1) with_write_lock change_port VLESS_PORT tcp ;;
+        2) with_write_lock change_uuid ;;
+        3) with_write_lock change_vless_sni ;;
         0 | "") return ;;
         esac
     done
@@ -1185,10 +1296,18 @@ pick_port() {
     printf '%s' "$((20000 + RANDOM % 20000))"
 }
 
+state_badge() {
+    case $1 in
+    missing) printf '%s○ 未安装%s' "$C_GREY" "$C_END" ;;
+    running) printf '%s● 运行中%s' "$C_GREEN" "$C_END" ;;
+    stopped) printf '%s● 已停止%s' "$C_RED" "$C_END" ;;
+    esac
+}
+
 argo_state() {
-    if [[ ! -x $ARGO_BIN ]]; then printf '%s○ 未安装%s' "$C_GREY" "$C_END"
-    elif argo_running; then printf '%s● 运行中%s' "$C_GREEN" "$C_END"
-    else printf '%s● 已停止%s' "$C_RED" "$C_END"; fi
+    if [[ ! -x $ARGO_BIN ]]; then state_badge missing
+    elif argo_running; then state_badge running
+    else state_badge stopped; fi
 }
 
 argo_node_state() {
@@ -1231,8 +1350,9 @@ argo_header() {
 
 write_argo_node_config() {
     argo_node_enabled || { warn "Argo 节点未配置"; return 1; }
-    local tmp="$ARGO_NODE_CONFIG.tmp"
+    local tmp
     mkdir -p "$SB_LOG"
+    tmp=$(new_secure_tmp "$ARGO_NODE_CONFIG") || { warn "mktemp 失败"; return 1; }
     cat >"$tmp" <<EOF
 {
   "log": { "level": "warn", "timestamp": true, "output": "$SB_LOG/argo-node.log" },
@@ -1262,18 +1382,15 @@ EOF
 install_argo_node_service() {
     case $INIT in
     systemd)
-        write_systemd_unit "$SB_ARGO_NODE_SERVICE" "sb3 argo node (sing-box)" \
+        install_systemd_unit "$SB_ARGO_NODE_SERVICE" "sb3 argo node (sing-box)" \
             "$SB_CORE run -c $ARGO_NODE_CONFIG" \
             "network-online.target nss-lookup.target" "network-online.target" 3 \
             $'LimitNOFILE=1048576\nNoNewPrivileges=true\nPrivateTmp=true' || return 1
-        systemctl daemon-reload
-        unit_ctl enable "$SB_ARGO_NODE_SERVICE"
         ;;
     openrc)
-        write_openrc_unit "$SB_ARGO_NODE_SERVICE" "sb3 argo node (sing-box)" \
+        install_openrc_unit "$SB_ARGO_NODE_SERVICE" "sb3 argo node (sing-box)" \
             "$SB_CORE" "run -c $ARGO_NODE_CONFIG" \
-            "$SB_LOG/argo-node.out.log" "$SB_LOG/argo-node.err.log"
-        unit_ctl enable "$SB_ARGO_NODE_SERVICE"
+            "$SB_LOG/argo-node.out.log" "$SB_LOG/argo-node.err.log" || return 1
         ;;
     esac
 }
@@ -1291,16 +1408,13 @@ argo_node_restart() {
 argo_service() {
     case $INIT in
     systemd)
-        write_systemd_unit "$SB_ARGO_SERVICE" "sb3 argo tunnel" \
+        install_systemd_unit "$SB_ARGO_SERVICE" "sb3 argo tunnel" \
             "$ARGO_BIN --edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run" \
             "network-online.target" "network-online.target" 5 || return 1
-        systemctl daemon-reload
-        unit_ctl enable "$SB_ARGO_SERVICE"
         ;;
     openrc)
-        write_openrc_unit "$SB_ARGO_SERVICE" "sb3 argo tunnel" \
-            "$ARGO_BIN" "--edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run"
-        unit_ctl enable "$SB_ARGO_SERVICE"
+        install_openrc_unit "$SB_ARGO_SERVICE" "sb3 argo tunnel" \
+            "$ARGO_BIN" "--edge-ip-version $ARGO_IP_VERSION --protocol http2 tunnel --config $ARGO_CFG run" || return 1
         ;;
     esac
 }
@@ -1375,7 +1489,7 @@ vless_ws_link() {
 }
 
 write_argo_links() {
-    local host=$1 name tmp="$ARGO_LINKS.tmp"
+    local host=$1 name
     [[ -n $host && -n $ARGO_NODE_UUID && -n $ARGO_NODE_PATH ]] || { warn "Argo 节点信息不完整"; return 1; }
     name=$(argo_node_name)
     {
@@ -1384,9 +1498,7 @@ write_argo_links() {
         vless_ws_link "${name}-80" "$host" 80 "$host" "$ARGO_NODE_PATH" none
         echo "# TLS 端口可改为 2053 2083 2087 2096 8443"
         echo "# 非 TLS 端口可改为 8080 8880 2052 2082 2086 2095（Cloudflare 需关闭 Always Use HTTPS）"
-    } >"$tmp"
-    mv -f "$tmp" "$ARGO_LINKS"
-    chmod 600 "$ARGO_LINKS"
+    } | atomic_write_file "$ARGO_LINKS" 600
 }
 
 show_argo_result() {
@@ -1571,20 +1683,20 @@ argo_menu() {
         printf '  %s[0]%s 返回主菜单\n\n' "$C_GREEN" "$C_END"
         read -rp "请选择: " c
         case $c in
-        1) argo_quick; pause ;;
-        2) argo_fixed; pause ;;
-        3) argo_status ;;
-        4) argo_delete_tunnel; pause ;;
-        5) argo_uninstall; pause ;;
+        1) with_write_lock argo_quick; pause ;;
+        2) with_write_lock argo_fixed; pause ;;
+        3) with_write_lock argo_status ;;
+        4) with_write_lock argo_delete_tunnel; pause ;;
+        5) with_write_lock argo_uninstall; pause ;;
         0 | "") return ;;
         esac
     done
 }
 
 vless_state() {
-    if ! vless_enabled; then printf '%s○ 未安装%s' "$C_GREY" "$C_END"
-    elif is_running; then printf '%s● 运行中%s' "$C_GREEN" "$C_END"
-    else printf '%s● 已停止%s' "$C_RED" "$C_END"; fi
+    if ! vless_enabled; then state_badge missing
+    elif is_running; then state_badge running
+    else state_badge stopped; fi
 }
 
 section_header() {
@@ -1777,21 +1889,29 @@ conf_value() {
 conf_port() { conf_value "$1" listen | sed -n 's/.*:\([0-9][0-9]*\)$/\1/p'; }
 
 atomic_write_file() {
-    local target=$1 mode=${2:-600} tmp
-    tmp="${target}.tmp.$$"
+    local target=$1 mode=${2:-600} validator=${3:-} tmp
+    mkdir -p "$(dirname "$target")" 2>/dev/null || return 1
+    tmp=$(umask 077; mktemp "${target}.XXXXXX") || return 1
     if ! cat >"$tmp"; then rm -f "$tmp"; return 1; fi
+    if [[ -n $validator ]] && ! "$validator" "$tmp"; then rm -f "$tmp"; return 1; fi
     if [[ -f $target ]]; then
         chmod --reference="$target" "$tmp" 2>/dev/null || chmod "$mode" "$tmp" 2>/dev/null || true
+        chown --reference="$target" "$tmp" 2>/dev/null || true
     else
         chmod "$mode" "$tmp" 2>/dev/null || true
+        chown root:root "$tmp" 2>/dev/null || true
     fi
-    chown root:root "$tmp" 2>/dev/null || true
     mv -f "$tmp" "$target" || { rm -f "$tmp"; return 1; }
+}
+
+new_secure_tmp() {
+    local target=$1
+    (umask 077; mktemp "${target}.XXXXXX")
 }
 
 conf_set() {
     local tmp
-    tmp="${1}.tmp.$$"
+    tmp=$(new_secure_tmp "$1") || return 1
     if ! awk -v k="$2" -v v="$3" '
         BEGIN { done = 0 }
         $0 ~ "^[[:space:]]*" k "[[:space:]]*=" && !done { print k " = " v; done = 1; next }
@@ -1918,11 +2038,9 @@ snell_show_start_error() {
 
 write_snell_main_service() {
     ensure_snell_config_dir || return 1
-    write_systemd_unit "$SB_SNELL_SERVICE" "sb3 Snell Proxy Service (v6)" \
+    install_systemd_unit "$SB_SNELL_SERVICE" "sb3 Snell Proxy Service (v6)" \
         "${SB_SNELL_BIN} -c ${SB_SNELL_CONF}" "network.target" "" "2s" \
         $'WorkingDirectory=/\nLimitNOFILE=65536\nStandardOutput=journal\nStandardError=journal\nSyslogIdentifier=sb3-snell' || return 1
-    systemctl daemon-reload >/dev/null 2>&1 || return 1
-    systemctl enable "${SB_SNELL_SERVICE}.service" >/dev/null 2>&1 || true
 }
 
 write_snell_user_service() {
@@ -1958,9 +2076,9 @@ snell_apply_conf_key() {
 snell_main_running() { unit_running "$SB_SNELL_SERVICE" "$SB_SNELL_BIN" "$SB_SNELL_BIN -c $SB_SNELL_CONF"; }
 
 snell_state() {
-    if ! snell_enabled; then printf '%s○ 未安装%s' "$C_GREY" "$C_END"
-    elif snell_main_running; then printf '%s● 运行中%s' "$C_GREEN" "$C_END"
-    else printf '%s● 已停止%s' "$C_RED" "$C_END"; fi
+    if ! snell_enabled; then state_badge missing
+    elif snell_main_running; then state_badge running
+    else state_badge stopped; fi
 }
 
 repair_snell_if_needed() {
@@ -2094,12 +2212,13 @@ json_check_file() {
     elif command -v jq >/dev/null 2>&1; then
         jq empty "$f" >/dev/null 2>&1
     else
+        warn "未安装 python3/jq，跳过 JSON 语法校验"
         return 0
     fi
 }
 
 write_links() {
-    local tmp="$SB_LINKS.tmp" i last_ver="" ver
+    local i last_ver="" ver
     has_nodes || { rm -f "$SB_LINKS"; return 0; }
     build_node_list
     {
@@ -2122,12 +2241,11 @@ write_links() {
                     "${SNELL_OUT_MODES[${NODE_SNELL_IDX[i]}]}" "${NODE_NAME[i]}"
             fi
         done
-    } >"$tmp" || return 1
-    mv -f "$tmp" "$SB_LINKS"; chmod 600 "$SB_LINKS"
+    } | atomic_write_file "$SB_LINKS" 600
 }
 
 write_clash() {
-    local tmp="$SB_CLASH.tmp" i nm names=() n
+    local i nm names=() n
     has_nodes || { rm -f "$SB_CLASH"; return 0; }
     build_node_list
     {
@@ -2169,12 +2287,11 @@ rules:
   - GEOIP,CN,DIRECT
   - MATCH,PROXY
 EOF
-    } >"$tmp" || return 1
-    mv -f "$tmp" "$SB_CLASH"; chmod 600 "$SB_CLASH"
+    } | atomic_write_file "$SB_CLASH" 600
 }
 
 write_surge() {
-    local tmp="$SB_SURGE.tmp" i nm addr psk mode
+    local i nm addr psk mode
     if ! snell_enabled || [[ -z ${IPV4:-} && -z ${IPV6:-} ]]; then
         rm -f "$SB_SURGE"; return 0
     fi
@@ -2191,12 +2308,11 @@ write_surge() {
             printf '%s = snell, %s, %s, psk = %s, version = 6, mode = %s, reuse = true, tfo = true\n' \
                 "$nm" "$addr" "${NODE_PORT[i]}" "$psk" "$mode"
         done
-    } >"$tmp" || return 1
-    mv -f "$tmp" "$SB_SURGE"; chmod 600 "$SB_SURGE"
+    } | atomic_write_file "$SB_SURGE" 600
 }
 
 write_singbox_client() {
-    local i nm CLIENT_NAMES=() CLIENT_NODES=() tmp="$SB_CLIENT.tmp" tags="" n nodes snell_ok=0
+    local i nm CLIENT_NAMES=() CLIENT_NODES=() tags="" n nodes snell_ok=0
     build_node_list
     core_supports_snell_v6 && snell_ok=1
     for ((i = 0; i < ${#NODE_NAME[@]}; i++)); do
@@ -2217,7 +2333,7 @@ write_singbox_client() {
         tags+="\"$n\""
     done
     nodes=$(join_commas "${CLIENT_NODES[@]}")
-    cat >"$tmp" <<EOF
+    if ! cat <<EOF | atomic_write_file "$SB_CLIENT" 600 json_check_file; then
 {
   "log": { "level": "info", "timestamp": true },
   "dns": {
@@ -2252,12 +2368,9 @@ $nodes,
   }
 }
 EOF
-    if ! json_check_file "$tmp"; then
-        rm -f "$tmp"
         warn "sing-box 客户端配置生成失败：JSON 校验未通过"
         return 1
     fi
-    mv -f "$tmp" "$SB_CLIENT"; chmod 600 "$SB_CLIENT"
 }
 
 write_outputs() {
@@ -2357,6 +2470,9 @@ fw_iptables_close() {
 
 fw_nft_save() {
     command -v nft >/dev/null 2>&1 && [[ -f /etc/nftables.conf ]] || return 0
+    if [[ -d $SB_DIR && ! -e $SB_DIR/.fw_nftables.conf.bak ]]; then
+        (umask 077; cp -p /etc/nftables.conf "$SB_DIR/.fw_nftables.conf.bak") 2>/dev/null || true
+    fi
     fw_atomic_save /etc/nftables.conf nft list ruleset || return 0
     if command -v systemctl >/dev/null 2>&1 && ! systemctl is-enabled --quiet nftables >/dev/null 2>&1; then
         systemctl enable nftables >/dev/null 2>&1 && [[ -d $SB_DIR ]] && : >"$SB_DIR/.fw_nftables_enabled"
@@ -2364,11 +2480,11 @@ fw_nft_save() {
 }
 
 fw_nft_input_chains() {
-    nft -a list ruleset 2>/dev/null | awk -v skip_ipt="$1" '
+    nft -a list ruleset 2>/dev/null | awk -v skip4="$1" -v skip6="$2" '
         $1 == "table" { family = $2; table = $3; gsub(/[{}]/, "", table) }
         $1 == "chain" { chain = $2; gsub(/[{}]/, "", chain); in_chain = 1; next }
         in_chain && /type filter/ && /hook input/ {
-            if (!(skip_ipt == "1" && (family == "ip" || family == "ip6") && table == "filter")) print family " " table " " chain
+            if (!((skip4 == "1" && family == "ip") || (skip6 == "1" && family == "ip6")) || table != "filter") print family " " table " " chain
         }
         in_chain && /^[[:space:]]*}/ { in_chain = 0 }
     '
@@ -2376,9 +2492,10 @@ fw_nft_input_chains() {
 
 fw_nft_open() {
     command -v nft >/dev/null 2>&1 || return 0
-    local port=$1 proto=$2 skip=0 chains changed=false protos family table chain p
-    command -v iptables >/dev/null 2>&1 && skip=1
-    chains=$(fw_nft_input_chains "$skip")
+    local port=$1 proto=$2 skip4=0 skip6=0 chains changed=false protos family table chain p
+    command -v iptables >/dev/null 2>&1 && iptables -L INPUT -n >/dev/null 2>&1 && skip4=1
+    command -v ip6tables >/dev/null 2>&1 && ip6tables -L INPUT -n >/dev/null 2>&1 && skip6=1
+    chains=$(fw_nft_input_chains "$skip4" "$skip6")
     [[ -n $chains ]] || return 0
     protos=$(fw_protos "$proto")
     while read -r family table chain; do
@@ -2693,6 +2810,58 @@ tail_follow_worker() {
     return 0
 }
 
+write_lock_acquire() {
+    local lockdir="$SB_DIR/.write.lock.d" owner=""
+    if (( ${SB_LOCK_DEPTH:-0} > 0 )); then
+        SB_LOCK_DEPTH=$((SB_LOCK_DEPTH + 1))
+        return 0
+    fi
+    mkdir -p "$SB_DIR" 2>/dev/null || return 1
+    if command -v flock >/dev/null 2>&1; then
+        exec 9>"$SB_DIR/.write.lock" 2>/dev/null || return 1
+        if ! flock -w 30 9; then exec 9>&-; return 1; fi
+        SB_LOCK_MODE="flock"
+    else
+        if ! mkdir "$lockdir" 2>/dev/null; then
+            owner=$(cat "$lockdir/owner" 2>/dev/null) || owner=""
+            if [[ $owner =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then
+                return 1
+            fi
+            rm -rf "$lockdir" 2>/dev/null || true
+            mkdir "$lockdir" 2>/dev/null || return 1
+        fi
+        printf '%s\n' "$$" >"$lockdir/owner" 2>/dev/null || true
+        SB_LOCK_MODE="mkdir"
+    fi
+    SB_LOCK_DEPTH=1
+    return 0
+}
+
+write_lock_release() {
+    local depth=${SB_LOCK_DEPTH:-0}
+    ((depth > 0)) || return 0
+    depth=$((depth - 1))
+    SB_LOCK_DEPTH=$depth
+    ((depth > 0)) && return 0
+    if [[ ${SB_LOCK_MODE:-} == flock ]]; then
+        exec 9>&-
+    elif [[ ${SB_LOCK_MODE:-} == mkdir ]]; then
+        rm -rf "$SB_DIR/.write.lock.d" 2>/dev/null || true
+    fi
+    SB_LOCK_MODE=""
+}
+
+with_write_lock() {
+    if ! write_lock_acquire; then
+        warn "另一个 sb3 操作正在进行，请稍后重试"
+        return 1
+    fi
+    "$@"
+    local rc=$?
+    write_lock_release
+    return $rc
+}
+
 install_lock_acquire() {
     local lock="$SB_LOG/.install.lock" owner=""
     mkdir -p "$SB_LOG" 2>/dev/null || return 1
@@ -2762,6 +2931,7 @@ launch_detached_install() {
     return 0
 }
 
+# 前台负责交互收集参数并保存 meta 后交接后台；SB_WORKER=1 的 worker 只读 meta 并执行安装。
 do_install() {
     local snell_failed=0
     check_root; detect_pm; detect_arch; detect_init; ensure_deps
@@ -2957,11 +3127,11 @@ modify_snell() {
         printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
         read -rp "请选择: " c
         case $c in
-        1) change_snell_port ;;
-        2) change_snell_psk ;;
-        3) change_snell_dns ;;
-        4) change_snell_mode ;;
-        5) change_snell_ipv6 ;;
+        1) with_write_lock change_snell_port ;;
+        2) with_write_lock change_snell_psk ;;
+        3) with_write_lock change_snell_dns ;;
+        4) with_write_lock change_snell_mode ;;
+        5) with_write_lock change_snell_ipv6 ;;
         0 | "") return ;;
         esac
     done
@@ -3116,7 +3286,9 @@ addremove_menu() {
         printf '  %s[0]%s 返回\n\n' "$C_GREEN" "$C_END"
         read -rp "请选择: " c
         case $c in
-        1) add_vless ;; 2) add_snell ;; 3) remove_vless ;; 4) remove_snell ;; 0 | "") return ;;
+        1) with_write_lock add_vless ;; 2) with_write_lock add_snell ;;
+        3) with_write_lock remove_vless ;; 4) with_write_lock remove_snell ;;
+        0 | "") return ;;
         esac
     done
 }
@@ -3343,9 +3515,9 @@ snell_multi_user_menu() {
         read -rp "请选择: " choice || return 0
         case "$choice" in
         1) snell_list_users; pause ;;
-        2) snell_add_user ;;
-        3) snell_delete_user ;;
-        4) snell_modify_user ;;
+        2) with_write_lock snell_add_user ;;
+        3) with_write_lock snell_delete_user ;;
+        4) with_write_lock snell_modify_user ;;
         5) snell_show_user_config ;;
         0 | "") return 0 ;;
         *) warn "请输入 0-5"; pause ;;
@@ -3370,7 +3542,7 @@ remove_self() {
 
 delete_all() {
     local i p left=() port svc snell_ports=()
-    local fw_dir_created=0 fw_v4_created=0 fw_v6_created=0 fw_nft_enabled=0
+    local fw_dir_created=0 fw_v4_created=0 fw_v6_created=0 fw_nft_enabled=0 fw_nft_backup=0
     local snell_user_created=0 snell_group_created=0 prev_unit_batch=${SB_UNIT_BATCH:-0}
     echo -e "${C_RED}${C_BOLD}警告: 将删除 sb3 脚本、Vless/Snell/Argo 的程序、服务、配置、日志、"
     echo -e "防火墙放行、cloudflared 登录文件、snell 系统用户以及脚本自身，且不可恢复。${C_END}"
@@ -3409,6 +3581,7 @@ delete_all() {
     [[ -f $SB_DIR/.fw_iptables_v4_created ]] && fw_v4_created=1
     [[ -f $SB_DIR/.fw_iptables_v6_created ]] && fw_v6_created=1
     [[ -f $SB_DIR/.fw_nftables_enabled ]] && fw_nft_enabled=1
+    [[ -f $SB_DIR/.fw_nftables.conf.bak ]] && fw_nft_backup=1
     [[ -f $SB_DIR/.snell_user_created ]] && snell_user_created=1
     [[ -f $SB_DIR/.snell_group_created ]] && snell_group_created=1
 
@@ -3430,7 +3603,14 @@ delete_all() {
     rm -f /run/"${SB_SERVICE}.pid" /run/"${SB_SNELL_SERVICE}.pid" /run/"${SB_SNELL_SERVICE}"-*.pid \
         /run/"${SB_ARGO_SERVICE}.pid" /run/"${SB_ARGO_NODE_SERVICE}.pid"
     argo_remove_owned_credentials
-    [[ -n ${SB_DIR:-} && $SB_DIR == /* && $SB_DIR != / ]] || err "SB_DIR 异常，已中止卸载: ${SB_DIR:-}"
+    if ((fw_nft_backup)); then
+        if cp -p "$SB_DIR/.fw_nftables.conf.bak" /etc/nftables.conf 2>/dev/null; then
+            info "已恢复原 /etc/nftables.conf"
+        else
+            left+=("nftables.conf 备份恢复失败: $SB_DIR/.fw_nftables.conf.bak")
+        fi
+    fi
+    validate_sb_dir || err "SB_DIR 校验失败，已中止卸载: ${SB_DIR:-}"
     rm -rf "$SB_DIR" /var/log/sb3
     rm -rf "${SB_TMP_BASE:-${TMPDIR:-/tmp}}"/sb3.* 2>/dev/null || true
     remove_old_shortcuts
@@ -3497,15 +3677,15 @@ menu() {
         printf '  %s[88]%s 删除脚本      %s[0]%s 退出脚本\n\n' "$C_RED" "$C_END" "$C_GREEN" "$C_END"
         read -rp "请选择: " c
         case $c in
-        1) update_script; pause ;;
+        1) with_write_lock update_script; pause ;;
         2) show_info; pause ;;
         3) modify_menu ;;
         4) addremove_menu ;;
-        5) regenerate ;;
+        5) with_write_lock regenerate ;;
         6) argo_menu ;;
         7) snell_multi_user_menu ;;
         8) core_update_menu ;;
-        88) delete_all ;;
+        88) with_write_lock delete_all ;;
         0 | "") echo "已退出"; return ;;
         esac
     done
@@ -3522,7 +3702,18 @@ main() {
     trap sb_cleanup_tmp EXIT
     case ${1:-} in
     -v | --version) echo "sb3 $SB_VER"; return ;;
-    install | --install) do_install; return $? ;;
+    install | --install)
+        local running=""
+        running=$(running_worker_pid) || running=""
+        if [[ -n $running ]]; then
+            warn "后台安装仍在运行（PID $running），请等待完成后重试"
+            echo "  实时进度: tail -f $SB_LOG/install-console.log"
+            [[ -t 1 ]] && tail_follow_worker "$running" "$SB_LOG/install-console.log"
+            return 0
+        fi
+        with_write_lock do_install
+        return $?
+        ;;
     install-worker | --install-worker)
         SB_WORKER=1
         printf '%s\n' "$$" >"$SB_LOG/install-worker.pid" 2>/dev/null || true
@@ -3537,7 +3728,7 @@ main() {
         detect_init
         [[ -f $SB_META ]] || err "尚未安装 sb3"
         load_meta
-        update_core "${2:-}"
+        with_write_lock update_core "${2:-}"
         return $?
         ;;
     esac
@@ -3550,7 +3741,7 @@ main() {
         return 0
     fi
     if [[ ! -f $SB_META || ! -x $SB_CORE ]]; then
-        do_install
+        with_write_lock do_install
         return $?
     fi
     detect_pm

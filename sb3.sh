@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.6"
+SB_VER="v2.5.7"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -392,15 +392,7 @@ detect_init() {
 }
 
 # ---------------------------------------------------------------- 下载 / 安装
-# 小文件/短文本统一用 http_get；大文件（sing-box/Snell 安装包）统一走 download_file 续传
-http_get() {
-    local url=$1 out=${2:-}
-    if [[ $out ]]; then
-        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time "${SB_DOWNLOAD_TIMEOUT:-900}" -o "$out" "$url"
-    else
-        curl -fsSL --retry 3 --retry-delay 2 --connect-timeout 15 --max-time "${SB_DOWNLOAD_TIMEOUT:-900}" "$url"
-    fi
-}
+# 大文件（sing-box / Snell / cloudflared）统一走 download_file（续传 / 重试 / 进度）
 
 fetch_script() {
     local out=$1
@@ -1378,11 +1370,14 @@ argo_install() {
     esac
     mkdir -p "$SB_DIR/bin"
     info "下载 cloudflared..."
-    http_get "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${a}" "$ARGO_BIN" || {
-        rm -f "$ARGO_BIN"; warn "cloudflared 下载失败"; return 1
+    download_file "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-${a}" "$ARGO_BIN" "cloudflared" || {
+        warn "cloudflared 下载失败；未完成文件已保留，重新运行可续传"; return 1
     }
     chmod 755 "$ARGO_BIN"
-    "$ARGO_BIN" --version >/dev/null 2>&1 || { warn "cloudflared 无法运行"; return 1; }
+    if ! "$ARGO_BIN" --version >/dev/null 2>&1; then
+        rm -f "$ARGO_BIN"
+        warn "cloudflared 无法运行，已删除，请重试"; return 1
+    fi
 }
 
 argo_node_enabled() { [[ -n ${ARGO_NODE_PORT:-} && -n ${ARGO_NODE_UUID:-} && -n ${ARGO_NODE_PATH:-} ]]; }
@@ -2978,43 +2973,17 @@ with_write_lock() {
     return $rc
 }
 
-install_lock_acquire() {
-    local lock="$SB_LOG/.install.lock" owner=""
-    mkdir -p "$SB_LOG" 2>/dev/null || return 1
-    if mkdir "$lock" 2>/dev/null; then
-        printf '%s\n' "$$" >"$lock/owner" 2>/dev/null || true
-        return 0
-    fi
-    owner=$(cat "$lock/owner" 2>/dev/null) || owner=""
-    if [[ $owner =~ ^[0-9]+$ ]] && kill -0 "$owner" 2>/dev/null; then
-        return 1
-    fi
-    rm -rf "$lock" 2>/dev/null || true
-    mkdir "$lock" 2>/dev/null || return 1
-    printf '%s\n' "$$" >"$lock/owner" 2>/dev/null || true
-    return 0
-}
-
-install_lock_release() {
-    rm -rf "$SB_LOG/.install.lock" 2>/dev/null || true
-}
-
 launch_detached_install() {
     local script_path="$SB_DIR/sb3.sh" console_log="$SB_LOG/install-console.log" worker_pid old_pid=""
     [[ -f $script_path ]] || { warn "后台安装需要脚本副本: $script_path"; return 1; }
-    if ! install_lock_acquire; then
-        warn "另一个后台安装启动流程正在进行，请稍后重试"
-        return 0
-    fi
     old_pid=$(running_worker_pid) || old_pid=""
     if [[ -n $old_pid ]]; then
-        install_lock_release
         trap - INT HUP TERM
         warn "已有后台安装进程在运行（PID $old_pid），不会重复启动"
         [[ -t 1 ]] && tail_follow_worker "$old_pid" "$console_log"
         return 0
     fi
-    : >"$console_log" || { install_lock_release; warn "无法写入后台安装日志: $console_log"; return 1; }
+    : >"$console_log" || { warn "无法写入后台安装日志: $console_log"; return 1; }
     rm -f "$SB_LOG/install.exit" "$SB_LOG/install-worker.pid"
     if command -v setsid >/dev/null 2>&1; then
         SB_WORKER=1 SB_FORCE_PROGRESS=1 TMPDIR="${SB_TMP_BASE:-/tmp}" setsid nohup bash "$script_path" --install-worker >"$console_log" 2>&1 </dev/null &
@@ -3039,7 +3008,6 @@ launch_detached_install() {
     elif [[ ! -f $SB_LOG/install.exit ]]; then
         warn "后台安装启动较慢或失败，可查看: $console_log"
     fi
-    install_lock_release
     info "安装已转入后台（PID $worker_pid），控制台断开不会中断；日志: $console_log"
     if [[ -t 1 ]]; then
         tail_follow_worker "$worker_pid" "$console_log"

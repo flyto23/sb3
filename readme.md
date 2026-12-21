@@ -58,7 +58,7 @@ sb3 --rollback-script # 回退到上次更新前的脚本备份
 - **更新 sb3 脚本**：菜单 `1`，只更新管理脚本本身；更新前会把旧脚本备份为 `sb3.sh.bak`，可用 `sb3 --rollback-script` 回退。
 - **更新 sing-box 核心**：菜单 `8` 进入子菜单（`1` 指定版本 / `2` 最新稳定版），或 `sb3 --update-core [版本]`。核心默认安装 `SB_CORE_FALLBACK` 指定版本；`--check-core` 查询官方最新 release。下载后会使用 GitHub release API 提供的 SHA256 摘要校验安装包（需 `sha256sum` 或 `openssl`）；随后在临时目录校验二进制可运行、并通过现有配置的 `sing-box check`，通过后才替换；相关服务重启失败会回滚旧核心。
 - **Snell 核心**：在安装/重装 Snell 时从 Surge 官方 release notes 解析 v6 版本并做运行校验后安装，没有单独命令。
-- **cloudflared**：首次使用 Argo 时下载到 `/etc/sb3/bin/cloudflared`。
+- **cloudflared**：首次使用 Argo 时下载到 `/etc/sb3/bin/cloudflared`，与 sing-box / Snell 同样走断点续传下载。
 
 ## Argo 说明
 
@@ -87,7 +87,7 @@ sb3 --rollback-script # 回退到上次更新前的脚本备份
 - 参数收集完成后，安装会自动转入独立后台会话（`setsid`/`nohup`），SSH 或 NAT 网页控制台断开不会中断安装；重新连接后运行 `sb3` 会自动跟随当前后台安装日志。
 - 日志：实时控制台日志 `/etc/sb3/log/install-console.log`，阶段日志 `/etc/sb3/log/install.log`，可 `tail -f` 查看。
 - 安装阶段细节只写日志，终端保留下载进度；安装完成后直接显示分享链接和文件位置。
-- 下载 sing-box / Snell 时优先 IPv4 + HTTP/1.1，带进度显示和低速超时；安装包缓存在 `/etc/sb3/.cache`，中断后重跑同一命令会断点续传。下载进程被系统 SIGKILL/SIGTERM 终止时会自动续传重试，默认 10 次（`SB_DOWNLOAD_RETRIES` 可调）。安装成功后默认清理缓存，可用 `SB_KEEP_CACHE=1` 保留。下载超时可用 `SB_DOWNLOAD_TIMEOUT`（默认 900 秒）和 `SB_SNELL_DOWNLOAD_TIMEOUT`（默认 600 秒）调整。
+- 下载 sing-box / Snell / cloudflared 时优先 IPv4 + HTTP/1.1，带进度显示和低速超时；sing-box / Snell 安装包缓存在 `/etc/sb3/.cache`，cloudflared 直接写入 `/etc/sb3/bin/cloudflared`，中断后重跑同一命令都会断点续传。下载进程被系统 SIGKILL/SIGTERM 终止时会自动续传重试，默认 10 次（`SB_DOWNLOAD_RETRIES` 可调）。安装成功后默认清理 sing-box / Snell 缓存，可用 `SB_KEEP_CACHE=1` 保留。下载超时可用 `SB_DOWNLOAD_TIMEOUT`（默认 900 秒）和 `SB_SNELL_DOWNLOAD_TIMEOUT`（默认 600 秒）调整。
 - 内存小于 512MB 时，会按内存的 1/4 为 Go 版 sing-box 写入 `GOMEMLIMIT` 软上限（24–128MiB），降低 OOM 概率；内存大小优先取 cgroup 的 `memory.max` / `memory.limit_in_bytes`（按 `/proc/self/cgroup` 定位实际 cgroup 目录），无限制时再读 `/proc/meminfo`；`--doctor` 还会显示 cgroup 当前使用量。
 - 想在前台安装（不转后台）用 `SB_FOREGROUND=1 bash sb3.sh --install`；强制转后台可用 `SB_FORCE_DETACH=1`。
 - NAT 机检测到的是出口公网 IP；如果服务商的端口映射外部端口与脚本中配置的端口不同，需要自行把外部端口映射到脚本端口，并在客户端使用对应的入口地址和外部端口。

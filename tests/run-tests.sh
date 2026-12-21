@@ -201,5 +201,36 @@ grep -q 'echo old' "$SB_SCRIPT_BAK" 2>/dev/null && ok || bad 'update_script did 
 rollback_script >/dev/null 2>&1 && ok || bad 'rollback_script failed'
 grep -q 'echo old' "$SB_DIR/sb3.sh" && ok || bad 'rollback_script did not restore backup'
 
+# ---------------------------------------------------------------- cloudflared via download_file
+if declare -F http_get >/dev/null 2>&1 || declare -F install_lock_acquire >/dev/null 2>&1; then
+    bad 'removed legacy helpers still defined'
+else
+    ok
+fi
+
+ARCH=amd64
+ARGO_BIN="$WORK/cloudflared-test"
+rm -f "$ARGO_BIN"
+download_called="$WORK/argo-download-called"
+download_file() {
+    printf 'called\n' > "$download_called"
+    printf '#!/usr/bin/env bash\nexit 0\n' > "$2"
+    chmod +x "$2"
+    return 0
+}
+argo_install >/dev/null 2>&1 && ok || bad 'argo_install (mock download) failed'
+[[ -f $download_called && -x $ARGO_BIN ]] && ok || bad 'argo_install did not use download_file'
+
+rm -f "$ARGO_BIN"
+download_file() {
+    printf '#!/usr/bin/env bash\nexit 7\n' > "$2"
+    return 0
+}
+if argo_install >/dev/null 2>&1; then
+    bad 'argo_install should reject non-working binary'
+else
+    [[ ! -e $ARGO_BIN ]] && ok || bad 'invalid cloudflared should be removed'
+fi
+
 echo "pass=$pass fail=$fail"
 [[ $fail == 0 ]]

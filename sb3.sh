@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.8"
+SB_VER="v2.5.9"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -2929,7 +2929,8 @@ write_lock_acquire() {
     fi
     mkdir -p "$SB_DIR" 2>/dev/null || return 1
     if command -v flock >/dev/null 2>&1; then
-        exec 9>"$SB_DIR/.write.lock" 2>/dev/null || return 1
+        # 注意：exec 不带命令时所有重定向都会永久生效；这里不能加 2>/dev/null，否则 stderr 会被永久丢弃
+        exec 9>"$SB_DIR/.write.lock" || return 1
         if ! flock -n 9; then
             warn "另一个 sb3 操作正在进行，最多等待 30 秒..."
             if ! flock -w 30 9; then exec 9>&-; return 1; fi

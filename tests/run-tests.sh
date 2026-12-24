@@ -104,6 +104,15 @@ if [[ $(uname -s) == Linux ]]; then
 fi
 
 # ---------------------------------------------------------------- write lock
+# exec with no command makes redirections permanent; acquiring the lock must not touch fd 2
+fd2_before=$(readlink /proc/$$/fd/2 2>/dev/null || true)
+write_lock_acquire
+fd2_after=$(readlink /proc/$$/fd/2 2>/dev/null || true)
+write_lock_release
+if [[ -n $fd2_before && -n $fd2_after ]]; then
+    [[ $fd2_before == "$fd2_after" ]] && ok || bad "write_lock_acquire changed stderr: $fd2_before -> $fd2_after"
+fi
+
 write_lock_acquire && ok || bad 'lock acquire'
 write_lock_acquire && ((SB_LOCK_DEPTH == 2)) && ok || bad 'lock reentrant acquire'
 write_lock_release

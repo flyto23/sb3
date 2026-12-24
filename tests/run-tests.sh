@@ -137,6 +137,24 @@ else
     rm -rf "$lockdir"
 fi
 
+# BusyBox flock supports -n but not -w; emulate one busy attempt to exercise the polling wait
+flock() {
+    if [[ $1 == -n ]]; then
+        if [[ ! -e $WORK/flock_busy_once ]]; then
+            : >"$WORK/flock_busy_once"
+            return 1
+        fi
+        return 0
+    fi
+    printf 'flock: unsupported option: %s\n' "$1" >&2
+    return 2
+}
+write_lock_acquire && ok || bad 'BusyBox-style flock busy retry'
+[[ ${SB_LOCK_MODE:-} == flock ]] && ok || bad 'BusyBox-style flock mode'
+write_lock_release
+unset -f flock
+grep -Fq -- 'flock -w' "$SRC" && bad 'flock -w is not portable' || ok
+
 # ---------------------------------------------------------------- other helpers
 [[ $(state_badge missing) == *未安装* ]] && ok || bad 'state_badge missing'
 [[ $(state_badge running) == *运行中* ]] && ok || bad 'state_badge running'

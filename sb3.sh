@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.10"
+SB_VER="v2.5.11"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -2943,7 +2943,7 @@ tail_follow_worker() {
 }
 
 write_lock_acquire() {
-    local lockdir="$SB_DIR/.write.lock.d" owner=""
+    local lockdir="$SB_DIR/.write.lock.d" owner="" i locked=0
     if (( ${SB_LOCK_DEPTH:-0} > 0 )); then
         SB_LOCK_DEPTH=$((SB_LOCK_DEPTH + 1))
         return 0
@@ -2954,7 +2954,12 @@ write_lock_acquire() {
         exec 9>"$SB_DIR/.write.lock" || return 1
         if ! flock -n 9; then
             warn "另一个 sb3 操作正在进行，最多等待 30 秒..."
-            if ! flock -w 30 9; then exec 9>&-; return 1; fi
+            # BusyBox flock 没有 -w：用非阻塞 flock 每秒轮询，最多等 30 秒
+            for ((i = 0; i < 30; i++)); do
+                sleep 1
+                if flock -n 9; then locked=1; break; fi
+            done
+            if ((locked == 0)); then exec 9>&-; return 1; fi
         fi
         SB_LOCK_MODE="flock"
     else

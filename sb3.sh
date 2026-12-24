@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.9"
+SB_VER="v2.5.10"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -2805,13 +2805,34 @@ prompt_snell_params() {
     echo
 }
 
+prompt_snell_optional() {
+    if ! snell_supported; then
+        warn "当前系统不支持 Snell（仅支持 Debian / Ubuntu + systemd），已跳过 Snell 安装"
+        SNELL_INSTALLED=3
+        return 0
+    fi
+    local ans def=${SNELL_PORT:-55301}
+    ans=$(ask "是否安装 Snell？" "y")
+    case ${ans,,} in
+    y | yes)
+        SNELL_INSTALLED=0
+        vless_enabled && [[ $def == "$VLESS_PORT" ]] && def=""
+        SNELL_PORT=$(ask_port "Snell 端口" "$def" both snell)
+        prompt_snell_params
+        ;;
+    *)
+        info "已跳过 Snell 安装"
+        SNELL_INSTALLED=3
+        ;;
+    esac
+}
+
 prompt_install_params() {
     need_tty; echo
     VLESS_PORT=$(ask_port "Vless 端口" "${VLESS_PORT:-55201}" tcp vless)
     REALITY_SNI=$(ask_domain "Vless SNI" "${REALITY_SNI:-www.microsoft.com}")
-    SNELL_PORT=$(ask_port "Snell 端口" "${SNELL_PORT:-55301}" both snell)
     echo
-    prompt_snell_params
+    prompt_snell_optional
 }
 
 # ================================================================ 应用配置 / 安装
@@ -3057,10 +3078,7 @@ do_install() {
             [[ -z $IPV4 && -z $IPV6 ]] && err "无法获取公网 IP，请检查网络"
             if [[ ${SNELL_INSTALLED:-0} != 1 && ${SNELL_INSTALLED:-0} != 3 ]]; then
                 need_tty; echo
-                local def=${SNELL_PORT:-55301}
-                vless_enabled && [[ $def == "$VLESS_PORT" ]] && def=""
-                SNELL_PORT=$(ask_port "Snell 端口" "$def" both snell)
-                prompt_snell_params
+                prompt_snell_optional
             fi
         fi
     else
@@ -3101,8 +3119,10 @@ do_install() {
     if [[ ${SNELL_INSTALLED:-0} != 3 ]]; then
         mark "正在创建 Snell 服务..."
         if ! install_snell; then
-            warn "Snell 安装失败，可稍后执行 sb3 --install 重试"
-            snell_supported && snell_failed=1
+            if snell_supported; then
+                warn "Snell 安装失败，可稍后执行 sb3 --install 重试"
+                snell_failed=1
+            fi
         fi
     fi
     save_meta || true
@@ -3396,6 +3416,10 @@ add_vless() {
 
 add_snell() {
     snell_enabled && { warn "Snell 已安装"; pause; return; }
+    if ! snell_supported; then
+        warn "当前系统不支持 Snell（仅支持 Debian / Ubuntu + systemd），已跳过 Snell 安装"
+        pause; return
+    fi
     need_tty; echo
     refresh_ips || true
     [[ -z $IPV4 && -z $IPV6 ]] && { warn "无法获取公网 IP，请检查网络"; pause; return; }

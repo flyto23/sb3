@@ -246,5 +246,47 @@ for pat in '(fetch_geo 4 >"$tmp/v4") 9>&- &' 'tail -n +1 -f "$log" 9>&- &' '--pr
     grep -Fq -- "$pat" "$SRC" && ok || bad "lock fd not closed for: $pat"
 done
 
+# ---------------------------------------------------------------- Snell install prompt flow
+(
+    snell_supported() { return 1; }
+    ask() { : >"$WORK/unsupported_ask_called"; printf 'x'; }
+    SNELL_INSTALLED=0
+    prompt_snell_optional >/dev/null 2>&1
+    [[ $SNELL_INSTALLED == 3 && ! -e $WORK/unsupported_ask_called ]]
+) && ok || bad 'unsupported system should skip Snell without asking'
+
+(
+    snell_supported() { return 0; }
+    ask() { printf 'n'; }
+    SNELL_INSTALLED=0
+    prompt_snell_optional >/dev/null 2>&1
+    [[ $SNELL_INSTALLED == 3 ]]
+) && ok || bad 'choosing no to Snell should set installed=3'
+
+(
+    snell_supported() { return 0; }
+    ask() { printf 'y'; }
+    ask_port() { printf '55123'; }
+    prompt_snell_params() { printf 'called\n' > "$WORK/prompt_snell_params_called"; }
+    VLESS_PORT=55201
+    SNELL_PORT=55301
+    SNELL_INSTALLED=3
+    prompt_snell_optional >/dev/null 2>&1
+    [[ $SNELL_INSTALLED == 0 && $SNELL_PORT == 55123 && -f "$WORK/prompt_snell_params_called" ]]
+) && ok || bad 'choosing yes to Snell should ask params'
+
+(
+    order="$WORK/prompt_order.txt"
+    : >"$order"
+    need_tty() { :; }
+    ask_port() { printf '%s\n' "$1" >> "$order"; printf '55201'; }
+    ask_domain() { printf 'ask_domain\n' >> "$order"; printf 'www.example.com'; }
+    snell_supported() { printf 'snell_supported\n' >> "$order"; return 1; }
+    prompt_install_params >/dev/null 2>&1
+    [[ $(sed -n '1p' "$order") == 'Vless 端口' &&
+        $(sed -n '2p' "$order") == 'ask_domain' &&
+        $(sed -n '3p' "$order") == 'snell_supported' ]]
+) && ok || bad 'Vless params must be asked before checking Snell support'
+
 echo "pass=$pass fail=$fail"
 [[ $fail == 0 ]]

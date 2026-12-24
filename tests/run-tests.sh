@@ -232,5 +232,10 @@ else
     [[ ! -e $ARGO_BIN ]] && ok || bad 'invalid cloudflared should be removed'
 fi
 
+# background children must not inherit the write-lock FD 9
+for pat in '(fetch_geo 4 >"$tmp/v4") 9>&- &' 'tail -n +1 -f "$log" 9>&- &' '--protocol http2 >"$ARGO_LOG" 2>&1 9>&- &'; do
+    grep -Fq -- "$pat" "$SRC" && ok || bad "lock fd not closed for: $pat"
+done
+
 echo "pass=$pass fail=$fail"
 [[ $fail == 0 ]]

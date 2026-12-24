@@ -3,7 +3,7 @@
 # Author: flyto23
 # License: GPL-3.0
 
-SB_VER="v2.5.7"
+SB_VER="v2.5.8"
 SB_REPO="flyto23/sb3"
 SB_RAW="https://raw.githubusercontent.com/${SB_REPO}/main/sb3.sh"
 SB_API="https://api.github.com/repos/${SB_REPO}/contents/sb3.sh?ref=main"
@@ -809,8 +809,8 @@ refresh_ips() {
         [[ $v6addrs == *inet6* ]] || probe_v6=0
     fi
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/sb3.XXXXXX") || return 1
-    (fetch_geo 4 >"$tmp/v4") & p4=$!
-    ((probe_v6)) && { (fetch_geo 6 >"$tmp/v6") & p6=$!; }
+    (fetch_geo 4 >"$tmp/v4") 9>&- & p4=$!
+    ((probe_v6)) && { (fetch_geo 6 >"$tmp/v6") 9>&- & p6=$!; }
     wait "$p4" 2>/dev/null || true
     ((probe_v6)) && wait "$p6" 2>/dev/null || true
     geo=""
@@ -1632,7 +1632,7 @@ argo_quick() {
     argo_prepare_node || return 1
     local ipver=$ARGO_CHOSEN_IPVER
     nohup "$ARGO_BIN" tunnel --url "http://localhost:$ARGO_NODE_PORT" --no-autoupdate \
-        --edge-ip-version "$ipver" --protocol http2 >"$ARGO_LOG" 2>&1 &
+        --edge-ip-version "$ipver" --protocol http2 >"$ARGO_LOG" 2>&1 9>&- &
     echo $! >"$ARGO_PID"
     info "等待 Argo 分配地址..."
     for ((i = 0; i < 20; i++)); do
@@ -2895,7 +2895,7 @@ tail_follow_worker() {
     if [[ -f $SB_LOG/install.exit ]]; then
         cat "$log" 2>/dev/null || true
     elif command -v tail >/dev/null 2>&1; then
-        tail -n +1 -f "$log" &
+        tail -n +1 -f "$log" 9>&- &
         tail_pid=$!
         for ((i = 0; i < 86400; i++)); do
             [[ -f $SB_LOG/install.exit ]] && break
@@ -2930,7 +2930,10 @@ write_lock_acquire() {
     mkdir -p "$SB_DIR" 2>/dev/null || return 1
     if command -v flock >/dev/null 2>&1; then
         exec 9>"$SB_DIR/.write.lock" 2>/dev/null || return 1
-        if ! flock -w 30 9; then exec 9>&-; return 1; fi
+        if ! flock -n 9; then
+            warn "另一个 sb3 操作正在进行，最多等待 30 秒..."
+            if ! flock -w 30 9; then exec 9>&-; return 1; fi
+        fi
         SB_LOCK_MODE="flock"
     else
         if ! mkdir "$lockdir" 2>/dev/null; then

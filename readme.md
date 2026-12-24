@@ -112,6 +112,7 @@ sb3 --version
 - **Argo 异常**：`systemctl status sb3-argo sb3-argo-node`，`journalctl -u sb3-argo -n 50 --no-pager`；固定隧道需有效的 Cloudflare 登录与域名配置。
 - **更新核心失败**：脚本保留旧核心并自动回滚；可先 `sb3 --check-core` 检查网络 / API 是否正常。
 - **卸载残留**：`88` 完成后会列出仍存在的文件，按提示手动处理。
+- **菜单操作卡住 / 提示“另一个 sb3 操作正在进行”**：v2.5.8 已修复后台 `tail` 和 Argo 快速隧道继承写锁 FD 的问题；若从旧版本升级前已卡住，新开终端执行 `fuser -v /etc/sb3/.write.lock` 查看占用进程，停止对应的 sb3 / cloudflared / tail 进程后重试。
 
 小内存机器（尤其 `/tmp` 为 tmpfs 的容器）若在更新/安装 sing-box 时被系统 SIGKILL（`Killed`），通常是 OOM。可先用 `dmesg -T | tail -30` 确认（容器内可能无权限）；脚本会自动断点续传重试，也可用 `SB_SKIP_CHECK=1 bash sb3.sh --install` 跳过配置校验后重试。
 
